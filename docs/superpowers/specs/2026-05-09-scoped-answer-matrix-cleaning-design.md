@@ -23,10 +23,10 @@ Question | Alias | default | US | CA | MX
 1. 正确支持 `Question | Alternative Saying | default | scope value...` 矩阵 FAQ。
 2. 一个主问题、多 scope 答案最终清洗成多条 scoped parent/chunk。
 3. `Alternative Saying` 表示主问题的问法变体，写入 `question_aliases`。
-4. `default/defalut` 表示默认答案，只作为 scope answer 空值的继承来源。
-5. 默认不额外生成无 scope 的通用 parent，避免和 model scoped parent 重复召回。
+4. `default/defalut` 表示整行兜底答案，只在该行所有 scope answer 都为空时生成一条无 scope 通用 parent/chunk。
+5. 如果该行已有任意 scope 专属答案，default 不生成、不继承给空 scope 列，避免重复召回。
 6. 保留已有 metadata/tag/scope 字段，不因为新清洗规则覆盖历史字段。
-7. 输出清洗诊断，让运营能看到继承、跳过、冲突和无法解析的原因。
+7. 输出清洗诊断，让运营能看到 default 兜底、跳过、冲突和无法解析的原因。
 
 ## 非目标
 
@@ -42,7 +42,7 @@ Question | Alias | default | US | CA | MX
 - 问法别名：`Alternative Saying` 列，按换行拆成多个 `question_aliases`。
 - 默认答案：`default` 或拼写错误的 `defalut` 列。
 - scope 答案：除保留列之外的矩阵答案列，每个列头代表一个 scope value，例如 `productModel=65M550KU` 或 `platform=Roku TV`。
-- 继承答案：scope answer 单元格为空但 default 有值时，为该 scope 生成 parent，answer 使用 default。
+- 默认兜底答案：该行所有 scope answer 单元格都为空但 default 有值时，生成一条无 scope 通用 parent/chunk。
 
 ## 与现有布局的关系
 
@@ -111,9 +111,14 @@ scope answer 列的列头需要被规范化成 scope key/value。第一阶段优
 
 ## 输出结构
 
-每个 scope answer 列生成一条 parent。一个 scope value 对应一个 answer，如果 answer 较长，后续仍由现有 chunk 逻辑拆成多个 chunk。
+每个有值的 scope answer 列生成一条 parent。一个 scope value 对应一个 answer，如果 answer 较长，后续仍由现有 chunk 逻辑拆成多个 chunk。default 列只在该行所有 scope answer 都为空时生成一条无 scope 通用 parent。
 
 目标产物必须是可以直接 ingest 到当前 retrieval 的 snake_case 结构。检索关键字段需要展平到 parent/chunk 顶层，同时在 `metadata` 中保留来源、矩阵列、answer source 和标准化 scope。
+
+scope 专属答案和 default 兜底答案使用同一套 parent/chunk 结构。区别是：
+
+- scope 专属答案：`scope_terms`、`scope_text` 有值，`metadata.scope` 有结构化 scope。
+- default 兜底答案：`scope_terms = []`、`scope_text = ""`、`metadata.scope = {}`、`metadata.scopeSignature = ""`。
 
 ### Parent Artifact
 
@@ -133,13 +138,6 @@ type ScopedAnswerParentArtifact = {
 
   scope_terms: string[]
   scope_text: string
-  product_model?: string
-  platform?: string
-  region?: string
-  channel?: string
-  product_category?: string
-  device_category?: string
-  app_version?: string
 
   source_files: string[]
   source_record_ids: string[]
@@ -147,6 +145,7 @@ type ScopedAnswerParentArtifact = {
 
   record_kind: string
   is_exact_faq: boolean
+  review_status: "approved" | "pending" | "blocked"
 
   metadata: {
     sourceType: "document" | "manual" | "repair"
@@ -158,8 +157,7 @@ type ScopedAnswerParentArtifact = {
 
     variantLabel?: string
     answerColumn?: string
-    answerSource?: "scope_column" | "default_inherited" | "manual" | "repair"
-    inheritedForColumn?: string
+    answerSource?: "scope_column" | "default_only" | "manual" | "repair"
     defaultAnswerPreview?: string
 
     scope: {
@@ -203,36 +201,20 @@ type ScopedAnswerChunkArtifact = {
 
   scope_terms: string[]
   scope_text: string
-  product_model?: string
-  platform?: string
-  region?: string
-  channel?: string
-  product_category?: string
-  device_category?: string
-  app_version?: string
 
   source_files: string[]
   source_record_ids: string[]
   source_parent_questions: string[]
+  record_kind: string
   is_exact_faq: boolean
 
   metadata?: Record<string, unknown>
 }
 ```
 
-### Scope Flattening
+### Scope Terms
 
-`metadata.scope` 是标准结构，顶层字段是检索入口。生成规则：
-
-```text
-metadata.scope.productModel[0] -> product_model
-metadata.scope.platform[0] -> platform
-metadata.scope.region[0] -> region
-metadata.scope.channel[0] -> channel
-metadata.scope.productCategory[0] -> product_category
-metadata.scope.deviceCategory[0] -> device_category
-metadata.scope.appVersion[0] -> app_version
-```
+`metadata.scope` 是标准结构，顶层 `scope_terms` 和 `scope_text` 是检索入口。不要再额外要求顶层 `product_model` 等平铺字段；型号等结构化值保留在 `metadata.scope` 里。
 
 `scope_terms` 用 snake_case key 和 normalized value：
 
@@ -275,16 +257,16 @@ Parent：
     "product_model:65m550ku"
   ],
   "scope_text": "Applicable product model: 65M550KU",
-  "product_model": "65M550KU",
-  "source_files": ["CdmtoshibaQnADataset_4 27.xlsx"],
-  "source_record_ids": ["doc_001:sheet:FAQ:12:65M550KU"],
   "source_parent_questions": [
     "Does this TV support Dolby Vision?",
     "Can it play Dolby Vision?",
     "Is Dolby Vision available?"
   ],
+  "source_files": ["CdmtoshibaQnADataset_4 27.xlsx"],
+  "source_record_ids": ["doc_001:sheet:FAQ:12:65M550KU"],
   "record_kind": "explicit_spreadsheet_faq",
   "is_exact_faq": true,
+  "review_status": "approved",
   "metadata": {
     "sourceType": "document",
     "documentId": "doc_001",
@@ -298,7 +280,12 @@ Parent：
     "scope": {
       "productModel": ["65M550KU"]
     },
-    "scopeSignature": "productModel=65M550KU"
+    "scopeSignature": "productModel=65M550KU",
+    "scopeRaw": {
+      "sheetName": "FAQ",
+      "variantLabel": "65M550KU",
+      "answerColumn": "65M550KU"
+    }
   }
 }
 ```
@@ -330,56 +317,124 @@ Chunk：
     "product_model:65m550ku"
   ],
   "scope_text": "Applicable product model: 65M550KU",
-  "product_model": "65M550KU",
-  "source_files": ["CdmtoshibaQnADataset_4 27.xlsx"],
-  "source_record_ids": ["doc_001:sheet:FAQ:12:65M550KU"],
   "source_parent_questions": [
     "Does this TV support Dolby Vision?",
     "Can it play Dolby Vision?",
     "Is Dolby Vision available?"
   ],
+  "source_files": ["CdmtoshibaQnADataset_4 27.xlsx"],
+  "source_record_ids": ["doc_001:sheet:FAQ:12:65M550KU"],
+  "record_kind": "explicit_spreadsheet_faq",
   "is_exact_faq": true
 }
 ```
 
-scope answer 单元格为空并继承 default 时保留相同顶层 scope 字段：
+### Default Fallback Example
+
+default 只在该行所有 scope answer 都为空时生成一条无 scope 通用 parent/chunk。
+
+Default parent：
 
 ```json
 {
+  "doc_id": "parent_default_001",
+  "question_raw": "Does this TV support Dolby Vision?",
+  "question_clean": "Does this TV support Dolby Vision?",
+  "question_normalized": "doesthistvsupportdolbyvision",
+  "question_signature": "does this tv support dolby vision",
+  "question_aliases": [
+    "Can it play Dolby Vision?",
+    "Is Dolby Vision available?"
+  ],
+  "question_alias_signatures": [
+    "can it play dolby vision",
+    "is dolby vision available"
+  ],
   "answer_raw": "Please check the technical specifications for this model.",
   "answer_clean": "Please check the technical specifications for this model.",
-  "product_model": "32V35KU",
-  "scope_terms": ["product_model:32v35ku"],
-  "scope_text": "Applicable product model: 32V35KU",
+  "scope_terms": [],
+  "scope_text": "",
+  "source_parent_questions": [
+    "Does this TV support Dolby Vision?",
+    "Can it play Dolby Vision?",
+    "Is Dolby Vision available?"
+  ],
+  "source_files": ["CdmtoshibaQnADataset_4 27.xlsx"],
+  "source_record_ids": ["doc_001:sheet:FAQ:12:default"],
+  "record_kind": "explicit_spreadsheet_faq",
+  "is_exact_faq": true,
+  "review_status": "approved",
   "metadata": {
+    "sourceType": "document",
+    "documentId": "doc_001",
+    "documentType": "xlsx",
+    "sheetName": "FAQ",
     "sheetLayout": "scoped_answer_matrix",
-    "variantLabel": "32V35KU",
+    "rowIndex": 12,
+    "variantLabel": "default",
     "answerColumn": "default",
-    "answerSource": "default_inherited",
-    "inheritedForColumn": "32V35KU",
-    "scope": {
-      "productModel": ["32V35KU"]
-    },
-    "scopeSignature": "productModel=32V35KU"
+    "answerSource": "default_only",
+    "scope": {},
+    "scopeSignature": "",
+    "scopeRaw": {
+      "sheetName": "FAQ",
+      "variantLabel": "default",
+      "answerColumn": "default"
+    }
   }
 }
 ```
 
-默认答案本身不生成无 scope parent。
+Default chunk：
+
+```json
+{
+  "chunk_id": "chunk_default_001",
+  "parent_id": "parent_default_001",
+  "chunk_order": 1,
+  "question_raw": "Does this TV support Dolby Vision?",
+  "question_clean": "Does this TV support Dolby Vision?",
+  "question_normalized": "doesthistvsupportdolbyvision",
+  "question_signature": "does this tv support dolby vision",
+  "question_aliases": [
+    "Can it play Dolby Vision?",
+    "Is Dolby Vision available?"
+  ],
+  "question_alias_signatures": [
+    "can it play dolby vision",
+    "is dolby vision available"
+  ],
+  "chunk_type": "answer",
+  "section_title": "Overview",
+  "chunk_text": "Please check the technical specifications for this model.",
+  "scope_terms": [],
+  "scope_text": "",
+  "embedding_text": "Question: Does this TV support Dolby Vision?\nAliases: Can it play Dolby Vision?; Is Dolby Vision available?\nAnswer: Please check the technical specifications for this model.",
+  "source_parent_questions": [
+    "Does this TV support Dolby Vision?",
+    "Can it play Dolby Vision?",
+    "Is Dolby Vision available?"
+  ],
+  "source_files": ["CdmtoshibaQnADataset_4 27.xlsx"],
+  "source_record_ids": ["doc_001:sheet:FAQ:12:default"],
+  "record_kind": "explicit_spreadsheet_faq",
+  "is_exact_faq": true
+}
+```
 
 ## 答案选择规则
 
 按行、按 scope answer 列处理：
 
 1. scope answer 单元格有值：生成 scoped parent，`answerSource = "scope_column"`。
-2. scope answer 单元格为空，default 有值：生成 scoped parent，answer 使用 default，`answerSource = "default_inherited"`。
-3. scope answer 单元格为空，default 也为空：不生成该 scoped parent，写 skipped diagnostic。
-4. 整行没有任何 scope answer 且 default 也为空：该行进入 blocked diagnostic，原因是缺少答案。
+2. 该行至少有一个 scope answer 单元格有值：只生成这些有值的 scoped parent；空 scope 列不继承 default，default 不生成通用 parent。
+3. 该行所有 scope answer 单元格都为空，default 有值：生成一条无 scope 通用 parent/chunk，`answerSource = "default_only"`。
+4. 该行所有 scope answer 单元格都为空，default 也为空：该行进入 blocked diagnostic，原因是缺少答案。
 5. scope answer 单元格和 default 都有值：scope answer 优先；default 不进入主 answer，可在 metadata 中保存 `defaultAnswerPreview` 便于审核，但不参与 embedding。
 
 ## Scope 与标签保留
 
-`scope` 表示适用范围，不表示答案一定不同。即使 answer 继承 default，`scope.productModel` 仍然有意义，因为它告诉检索层这条答案适用于哪个 model。
+`scope` 表示适用范围，不表示答案一定不同。只有 scope 专属答案才写 `metadata.scope` 和顶层 `scope_terms/scope_text`。default 兜底答案是通用答案，必须保持 `metadata.scope = {}`、`metadata.scopeSignature = ""`、`scope_terms = []`、`scope_text = ""`。
 
 scope 合并优先级：
 
@@ -405,16 +460,8 @@ scope 合并优先级：
 - `metadata.variantLabel`
 - `metadata.answerSource`
 - `metadata.answerColumn`
-- `metadata.inheritedForColumn`
 - `scope_terms`
 - `scope_text`
-- `product_model`
-- `platform`
-- `region`
-- `channel`
-- `product_category`
-- `device_category`
-- `app_version`
 
 顶层 `scope_terms` 是新生成的检索字段，不应和历史 metadata 中的 `scope_terms` 混用覆盖。如果历史 metadata 里已有 `scope_terms`，需要保留在 metadata，并把规范化后的适用范围写入顶层 `scope_terms`。
 
@@ -481,7 +528,8 @@ interface ParsedWorkbook {
 
 - 同一主问题、同一 scopeSignature、不同答案：冲突。
 - 同一主问题、不同 scopeSignature、不同答案：不是冲突。
-- 同一主问题、同一 scopeSignature，一个 scope answer，一个 default inherited answer：scope answer 优先；如果两条记录都存在，保留 scope answer，default inherited 作为低优先级候选丢弃并记录诊断。
+- 同一主问题、同一空 scopeSignature、不同 default_only 答案：冲突。
+- scoped answer 和 default_only answer 的 scopeSignature 不同；default_only 只作为无 scope 兜底，不作为某个 model 的低优先级候选。
 
 ## Manifest 与诊断
 
@@ -492,11 +540,11 @@ manifest 增加或复用以下诊断：
   "documentDiagnostics": [
     {
       "status": "warning",
-      "reason": "Default answer inherited for scoped answer",
+      "reason": "Default answer emitted because no scoped answer exists",
       "metadata": {
         "sheetName": "FAQ",
         "rowIndex": 12,
-        "scopeColumn": "32V35KU"
+        "answerColumn": "default"
       }
     }
   ]
@@ -507,7 +555,7 @@ manifest 增加或复用以下诊断：
 
 - `scopedMatrixRowCount`
 - `scopeSpecificAnswerCount`
-- `defaultInheritedAnswerCount`
+- `defaultOnlyAnswerCount`
 - `skippedScopedAnswerCount`
 - `aliasCount`
 
@@ -523,7 +571,8 @@ Does it support Dolby Vision? | Can it play Dolby Vision?
 Is Dolby Vision available? | Check the product specs. | It supports Dolby Vision. |
 ```
 
-输出两条 parent：
+输出规则：
+如果这一行 `65M550KU` 有专属答案、`32V35KU` 为空、default 有值，只生成 `65M550KU` 的 scoped parent。default 不生成，也不继承给 `32V35KU`。
 
 ```text
 Parent A
@@ -534,16 +583,19 @@ scope.productModel = 65M550KU
 answerSource = scope_column
 ```
 
+如果这一行所有 scope answer 都为空且 default 有值，只生成一条无 scope 的 default parent：
+
 ```text
-Parent B
+Default Parent
 question = Does it support Dolby Vision?
 question_aliases = [Can it play Dolby Vision?, Is Dolby Vision available?]
 answer = Check the product specs.
-scope.productModel = 32V35KU
-answerSource = default_inherited
+scope_terms = []
+scope_text = ""
+metadata.scope = {}
+metadata.scopeSignature = ""
+answerSource = default_only
 ```
-
-不生成第三条无 scope default parent。
 
 ## API 与 UI 影响
 
@@ -554,7 +606,7 @@ API 不需要新增清洗任务入参。现有 `documentIds`、`mappingId`、`ma
 - parent 使用顶层 `doc_id`，retriever 需要兼容 `id` 和 `doc_id`。
 - chunk 使用顶层 `chunk_id` 和 `parent_id`，retriever 需要兼容 `id` 和 `chunk_id`。
 - exact 召回读取顶层 `question_aliases`、`question_alias_signatures`、`source_parent_questions`、`is_exact_faq`。
-- scope 召回读取顶层 `scope_terms`、`product_model`、`platform`、`region` 等字段。
+- scope 召回读取顶层 `scope_terms` 和 `scope_text`，并可用 `metadata.scope` 做结构化过滤。
 - 数据库/API 如果仍使用 camelCase，需要在落库和读取时做双向映射；artifact/index 层以 snake_case 为准。
 
 版本详情 UI 需要：
@@ -562,7 +614,7 @@ API 不需要新增清洗任务入参。现有 `documentIds`、`mappingId`、`ma
 - 展示 `question_aliases` 数量和内容。
 - 展示 `scope` 中的 productModel/platform/region 等适用范围。
 - 展示顶层 `scope_terms`、`scope_text` 或其转换后的可读适用范围。
-- 展示 `answerSource`，区分 scope 专属和 default 继承。
+- 展示 `answerSource`，区分 scope 专属和 default 兜底。
 - 首版构建时，如果没有参考版本，不应把本次候选内容标成“当前知识版本内容”。
   - 对同一个首版任务内的冲突，左右两侧都应显示“本次文档库内容”，用来源文件、sheet、行号或 answerSource 区分。
   - 底层 comparison 逻辑不应在 `referenceVersion` 为空时把当前候选 version 当作历史版本。
@@ -574,22 +626,22 @@ API 不需要新增清洗任务入参。现有 `documentIds`、`mappingId`、`ma
 1. `Question | Alternative Saying | default | 65M550KU | 32V35KU` 被识别为 `scoped_answer_matrix`。
 2. `Alternative Saying` 多行内容进入 `question_aliases`。
 3. scope answer 有答案时使用 scope answer，`answerSource = scope_column`。
-4. scope answer 空、default 有值时继承 default，`answerSource = default_inherited`。
-5. default 不额外生成无 scope parent。
+4. 只要一行存在任意 scope answer，default 不生成也不继承给空 scope 列。
+5. 所有 scope answer 都为空且 default 有值时，只生成一条无 scope default parent/chunk，`answerSource = default_only`。
 6. 同一主问题不同 scope 不触发冲突。
 7. 同一主问题同一 scope 不同答案触发冲突。
 8. 旧 metadata 的 `tags`、`scope_terms` 等字段被保留。
 9. workbook 单元格内换行不会拆坏行数。
 10. `defalut` 拼写错误被当作 default 列。
 11. 首版全量构建无 reference version 时，冲突确认卡不显示“当前知识版本内容”。
-12. parent 顶层生成 `doc_id`、`question_raw`、`question_normalized`、`question_signature`、`answer_raw`、`answer_clean`、`scope_terms`、`scope_text`、`product_model`、`source_parent_questions`、`is_exact_faq`。
-13. chunk 顶层生成 `chunk_id`、`question_*`、`scope_terms`、`scope_text`、`product_model`、`source_parent_questions`、`is_exact_faq`。
+12. parent 顶层生成 `doc_id`、`question_raw`、`question_normalized`、`question_signature`、`answer_raw`、`answer_clean`、`scope_terms`、`scope_text`、`source_parent_questions`、`is_exact_faq`、`review_status`。
+13. chunk 顶层生成 `chunk_id`、`question_*`、`scope_terms`、`scope_text`、`source_parent_questions`、`record_kind`、`is_exact_faq`。
 14. retriever 能从顶层 snake_case 字段读取 alias、scope 和 exact flags。
 
 新增回归数据：
 
 - 使用一个小型 xlsx fixture，包含多行 alias、空 scope answer、scope-specific answer、拼写错误 `defalut`。
-- 断言 parent 数、chunk 数、alias 数、继承数、scopeSignature。
+- 断言 parent 数、chunk 数、alias 数、default 兜底数、scopeSignature。
 
 ## 推荐实施顺序
 
