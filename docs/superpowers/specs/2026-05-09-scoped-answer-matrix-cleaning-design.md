@@ -1,27 +1,29 @@
-# Model Matrix FAQ 清洗设计
+# Scoped Answer Matrix 清洗设计
 
 ## 背景
 
-Toshiba 这类 FAQ Excel 会使用矩阵表表达同一个主问题在不同型号下的答案：
+Toshiba 这类 FAQ Excel 会使用矩阵表表达同一个主问题在不同 scope 下的答案。最常见的 scope 是产品型号，也可以是平台、地区、渠道、产品品类或应用版本：
 
 ```text
 Question | Alternative Saying | default | model 1 | model 2 | ...
+Question | Alias | default | Roku | Google | Fire
+Question | Alias | default | US | CA | MX
 ```
 
 现有清洗逻辑已经支持普通 FAQ、sheet scoped FAQ、简单矩阵 FAQ 和 scope 映射，但它对这种表头的语义判断不够准确：
 
 - `Alternative Saying` 目前没有进入 `question_aliases`。
 - `default/defalut` 目前不会被当作默认答案列。
-- `model 1 / model 2` 目前只会作为普通变体列或普通列头，不会稳定转成 `scope.productModel`。
+- `model 1 / model 2`、`Roku / Google`、`US / CA` 这类列目前只会作为普通变体列或普通列头，不会稳定转成 scope。
 - 如果走现有 `faq_matrix`，除 `Question` 以外的所有列都会被当作答案列，导致 `Alternative Saying` 被误清洗成答案。
 - Excel 单元格内换行会破坏当前基于文本行的 workbook 中间格式，导致带多行别名的记录被拆坏。
 
 ## 目标
 
-1. 正确支持 `Question | Alternative Saying | default | model...` 矩阵 FAQ。
-2. 一个主问题、多 model 答案最终清洗成多条 scoped parent/chunk。
+1. 正确支持 `Question | Alternative Saying | default | scope value...` 矩阵 FAQ。
+2. 一个主问题、多 scope 答案最终清洗成多条 scoped parent/chunk。
 3. `Alternative Saying` 表示主问题的问法变体，写入 `question_aliases`。
-4. `default/defalut` 表示默认答案，只作为 model 空答案的继承来源。
+4. `default/defalut` 表示默认答案，只作为 scope answer 空值的继承来源。
 5. 默认不额外生成无 scope 的通用 parent，避免和 model scoped parent 重复召回。
 6. 保留已有 metadata/tag/scope 字段，不因为新清洗规则覆盖历史字段。
 7. 输出清洗诊断，让运营能看到继承、跳过、冲突和无法解析的原因。
@@ -29,7 +31,7 @@ Question | Alternative Saying | default | model 1 | model 2 | ...
 ## 非目标
 
 - 不引入 LLM 解析表结构。
-- 不把多个 model 答案塞进同一个 parent 的 object answer。
+- 不把多个 scope 答案塞进同一个 parent 的 object answer。
 - 不改变 RAG 的 parent/chunk 基本结构。
 - 不强制每个清洗任务都上传映射表。
 - 不把 `Alternative Saying` 当作 platform/model 变体。
@@ -39,8 +41,34 @@ Question | Alternative Saying | default | model 1 | model 2 | ...
 - 主问题：`Question` 列。
 - 问法别名：`Alternative Saying` 列，按换行拆成多个 `question_aliases`。
 - 默认答案：`default` 或拼写错误的 `defalut` 列。
-- 型号答案：除保留列之外的 model 列，每个列头代表一个 `productModel`。
-- 继承答案：model 单元格为空但 default 有值时，为该 model 生成 parent，answer 使用 default。
+- scope 答案：除保留列之外的矩阵答案列，每个列头代表一个 scope value，例如 `productModel=65M550KU` 或 `platform=Roku TV`。
+- 继承答案：scope answer 单元格为空但 default 有值时，为该 scope 生成 parent，answer 使用 default。
+
+## 与现有布局的关系
+
+`scoped_answer_matrix` 不包含旧的 `faq_table`、`faq_matrix`、`sheet_scoped_faq` 和 `spec_table`。更通用的关系是：它们都是 spreadsheet cleaner 下的不同 extractor。
+
+```text
+通用 spreadsheet cleaner
+├─ faq_table：question + answer
+├─ alias_faq：question + alias + answer
+├─ scoped_answer_matrix：question + alias + default + answer variants by scope
+├─ sheet_scoped_faq：sheetName 提供 scope + question/answer
+└─ spec_table：model + specTerm + specValue
+```
+
+实现上应该先做列角色识别，再选择 extractor。列角色包括：
+
+```text
+question
+alias
+default_answer
+answer_variant
+scope
+ignored
+```
+
+这样 Toshiba 的 model 矩阵只是 `scoped_answer_matrix` 的一个实例，不是专用规则。
 
 ## 表头识别
 
@@ -50,21 +78,21 @@ Question | Alternative Saying | default | model 1 | model 2 | ...
 type FaqSheetLayout =
   | "faq_table"
   | "faq_matrix"
-  | "model_matrix_faq"
+  | "scoped_answer_matrix"
   | "sheet_scoped_faq"
   | "spec_table"
   | "ignore"
   | "unsupported"
 ```
 
-`model_matrix_faq` 的识别条件：
+`scoped_answer_matrix` 的识别条件：
 
 - 有一个问题列：`Question`、`Q`、`Main Question`、`主问题` 等。
 - 有可选别名列：`Alternative Saying`、`Alternative Sayings`、`Alias`、`Aliases`、`同义问`、`相似问法` 等。
 - 有可选默认答案列：`default`、`defalut`、`fallback`、`通用答案`、`默认答案`。
-- 至少有一个 model answer 列。
+- 至少有一个 scope answer 列。
 
-保留列不参与 model answer 生成：
+保留列不参与 scope answer 生成：
 
 ```text
 Question
@@ -73,11 +101,17 @@ default / defalut
 显式 scope 列：model / platform / region / channel / productCategory 等
 ```
 
-model answer 列的列头需要规范化为 `productModel` 值。列头如果是 `model - 65M550KU`，取 `65M550KU`；如果是 `65M550KU`，直接使用。
+scope answer 列的列头需要被规范化成 scope key/value。第一阶段优先支持：
+
+- `65M550KU`、`model - 65M550KU` -> `productModel=65M550KU`
+- `Roku`、`Google`、`Fire` -> `platform=Roku TV|Google TV|Fire TV`
+- `US`、`CA` 这类明确地区列 -> `region=US|CA`
+
+无法识别 scope key 的答案列仍可生成 parent，但需要写 `variantLabel` 和 warning diagnostic，提醒运营补充映射或确认列语义。
 
 ## 输出结构
 
-每个 model answer 列生成一条 parent。一个 model 对应一个 answer，如果 answer 较长，后续仍由现有 chunk 逻辑拆成多个 chunk。
+每个 scope answer 列生成一条 parent。一个 scope value 对应一个 answer，如果 answer 较长，后续仍由现有 chunk 逻辑拆成多个 chunk。
 
 示例：
 
@@ -92,19 +126,19 @@ model answer 列的列头需要规范化为 `productModel` 值。列头如果是
   "answer": "The 65M550KU supports Dolby Vision.",
   "metadata": {
     "sheetName": "FAQ",
-    "sheetLayout": "model_matrix_faq",
+    "sheetLayout": "scoped_answer_matrix",
     "variantLabel": "65M550KU",
     "scope": {
       "productModel": ["65M550KU"]
     },
     "scopeSignature": "productModel=65M550KU",
-    "answerSource": "model_column",
+    "answerSource": "scope_column",
     "answerColumn": "65M550KU"
   }
 }
 ```
 
-model 单元格为空并继承 default 时：
+scope answer 单元格为空并继承 default 时：
 
 ```json
 {
@@ -112,7 +146,7 @@ model 单元格为空并继承 default 时：
   "question_aliases": ["Can it play Dolby Vision?"],
   "answer": "Please check the technical specifications for this model.",
   "metadata": {
-    "sheetLayout": "model_matrix_faq",
+    "sheetLayout": "scoped_answer_matrix",
     "variantLabel": "32V35KU",
     "scope": {
       "productModel": ["32V35KU"]
@@ -129,13 +163,13 @@ model 单元格为空并继承 default 时：
 
 ## 答案选择规则
 
-按行、按 model 列处理：
+按行、按 scope answer 列处理：
 
-1. model 单元格有值：生成 model scoped parent，`answerSource = "model_column"`。
-2. model 单元格为空，default 有值：生成 model scoped parent，answer 使用 default，`answerSource = "default_inherited"`。
-3. model 单元格为空，default 也为空：不生成该 model parent，写 skipped diagnostic。
-4. 整行没有任何 model 答案且 default 也为空：该行进入 blocked diagnostic，原因是缺少答案。
-5. model 单元格和 default 都有值：model 单元格优先；default 不进入主 answer，可在 metadata 中保存 `defaultAnswerPreview` 便于审核，但不参与 embedding。
+1. scope answer 单元格有值：生成 scoped parent，`answerSource = "scope_column"`。
+2. scope answer 单元格为空，default 有值：生成 scoped parent，answer 使用 default，`answerSource = "default_inherited"`。
+3. scope answer 单元格为空，default 也为空：不生成该 scoped parent，写 skipped diagnostic。
+4. 整行没有任何 scope answer 且 default 也为空：该行进入 blocked diagnostic，原因是缺少答案。
+5. scope answer 单元格和 default 都有值：scope answer 优先；default 不进入主 answer，可在 metadata 中保存 `defaultAnswerPreview` 便于审核，但不参与 embedding。
 
 ## Scope 与标签保留
 
@@ -144,7 +178,7 @@ model 单元格为空并继承 default 时：
 scope 合并优先级：
 
 ```text
-人工编辑确认 > 文档显式 scope 列 > model answer 列头 > sheetName > mapping version > 空 scope
+人工编辑确认 > 文档显式 scope 列 > scope answer 列头 > sheetName > mapping version > 空 scope
 ```
 
 实现时必须保留已有 metadata 字段，例如：
@@ -200,7 +234,7 @@ Connect TV to Alexa
 别名不参与：
 
 - answer 生成
-- model scope 判断
+- scope 判断
 - conflict key 中的 primary question 替代
 
 ## Workbook 解析
@@ -224,11 +258,11 @@ interface ParsedWorkbook {
 
 冲突检测应继续使用 `question + scopeSignature + variantLabel + sheetName`。
 
-对于 model matrix FAQ：
+对于 scoped answer matrix：
 
-- 同一主问题、同一 model、不同答案：冲突。
-- 同一主问题、不同 model、不同答案：不是冲突。
-- 同一主问题、同一 model，一个 model answer，一个 default inherited answer：model answer 优先；如果两条记录都存在，保留 model answer，default inherited 作为低优先级候选丢弃并记录诊断。
+- 同一主问题、同一 scopeSignature、不同答案：冲突。
+- 同一主问题、不同 scopeSignature、不同答案：不是冲突。
+- 同一主问题、同一 scopeSignature，一个 scope answer，一个 default inherited answer：scope answer 优先；如果两条记录都存在，保留 scope answer，default inherited 作为低优先级候选丢弃并记录诊断。
 
 ## Manifest 与诊断
 
@@ -239,11 +273,11 @@ manifest 增加或复用以下诊断：
   "documentDiagnostics": [
     {
       "status": "warning",
-      "reason": "Default answer inherited for model",
+      "reason": "Default answer inherited for scoped answer",
       "metadata": {
         "sheetName": "FAQ",
         "rowIndex": 12,
-        "modelColumn": "32V35KU"
+        "scopeColumn": "32V35KU"
       }
     }
   ]
@@ -252,10 +286,10 @@ manifest 增加或复用以下诊断：
 
 建议统计字段：
 
-- `modelMatrixRowCount`
-- `modelSpecificAnswerCount`
+- `scopedMatrixRowCount`
+- `scopeSpecificAnswerCount`
 - `defaultInheritedAnswerCount`
-- `skippedModelAnswerCount`
+- `skippedScopedAnswerCount`
 - `aliasCount`
 
 这些统计写入 `stageSummary` 或 manifest 的 `cleaningStats`，用于解释为什么 Excel 行数和 parent 数不同。
@@ -278,7 +312,7 @@ question = Does it support Dolby Vision?
 question_aliases = [Can it play Dolby Vision?, Is Dolby Vision available?]
 answer = It supports Dolby Vision.
 scope.productModel = 65M550KU
-answerSource = model_column
+answerSource = scope_column
 ```
 
 ```text
@@ -299,35 +333,38 @@ API 不需要新增清洗任务入参。现有 `documentIds`、`mappingId`、`ma
 版本详情 UI 需要：
 
 - 展示 `question_aliases` 数量和内容。
-- 展示 `scope.productModel`。
-- 展示 `answerSource`，区分 model 专属和 default 继承。
+- 展示 `scope` 中的 productModel/platform/region 等适用范围。
+- 展示 `answerSource`，区分 scope 专属和 default 继承。
 - 首版构建时，如果没有参考版本，不应把本次候选内容标成“当前知识版本内容”。
+  - 对同一个首版任务内的冲突，左右两侧都应显示“本次文档库内容”，用来源文件、sheet、行号或 answerSource 区分。
+  - 底层 comparison 逻辑不应在 `referenceVersion` 为空时把当前候选 version 当作历史版本。
 
 ## 测试计划
 
 新增 builder 单测：
 
-1. `Question | Alternative Saying | default | 65M550KU | 32V35KU` 被识别为 `model_matrix_faq`。
+1. `Question | Alternative Saying | default | 65M550KU | 32V35KU` 被识别为 `scoped_answer_matrix`。
 2. `Alternative Saying` 多行内容进入 `question_aliases`。
-3. model 有答案时使用 model answer，`answerSource = model_column`。
-4. model 空、default 有值时继承 default，`answerSource = default_inherited`。
+3. scope answer 有答案时使用 scope answer，`answerSource = scope_column`。
+4. scope answer 空、default 有值时继承 default，`answerSource = default_inherited`。
 5. default 不额外生成无 scope parent。
-6. 同一主问题不同 model 不触发冲突。
-7. 同一主问题同一 model 不同答案触发冲突。
+6. 同一主问题不同 scope 不触发冲突。
+7. 同一主问题同一 scope 不同答案触发冲突。
 8. 旧 metadata 的 `tags`、`scope_terms` 等字段被保留。
 9. workbook 单元格内换行不会拆坏行数。
 10. `defalut` 拼写错误被当作 default 列。
+11. 首版全量构建无 reference version 时，冲突确认卡不显示“当前知识版本内容”。
 
 新增回归数据：
 
-- 使用一个小型 xlsx fixture，包含多行 alias、空 model answer、model-specific answer、拼写错误 `defalut`。
+- 使用一个小型 xlsx fixture，包含多行 alias、空 scope answer、scope-specific answer、拼写错误 `defalut`。
 - 断言 parent 数、chunk 数、alias 数、继承数、scopeSignature。
 
 ## 推荐实施顺序
 
 1. 抽出结构化 workbook row parser，避免换行破坏行。
-2. 增加 header classifier，识别 question、alias、default、scope、model answer columns。
-3. 实现 `model_matrix_faq` 抽取器。
+2. 增加 header classifier，识别 question、alias、default、scope、answer variant columns。
+3. 实现 `scoped_answer_matrix` 抽取器。
 4. 将 aliases 写入 parent/chunk/embedding metadata。
 5. 调整 conflict key 和诊断统计。
 6. 更新版本详情 UI 的展示文案。
