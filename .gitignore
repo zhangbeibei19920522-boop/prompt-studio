@@ -42,3 +42,14 @@ next-env.d.ts
 data/
 .worktrees/
 .superpowers/
+
+# sentiment-agent: 真实业务知识库（含 Hisense 内部 SOP/培训/隐私文档），不入仓
+docs/Sentiment analysis Agent/knowledge/
+
+# 临时与本地数据文件，不入仓
+tmp/
+runtime/
+cdmtv/
+claw-code/
+*.xlsx
+/123
