@@ -1,9 +1,10 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Database } from "lucide-react"
 
 import type {
+  CustomerMappingSummary,
   KnowledgeBase,
   KnowledgeBuildTask,
   KnowledgeIndexVersion,
@@ -39,6 +40,7 @@ interface KnowledgeAutomationPanelProps {
     tasks: KnowledgeBuildTask[]
     versions: KnowledgeVersion[]
     indexVersions: KnowledgeIndexVersion[]
+    scopeMappings?: CustomerMappingSummary[]
   }
 }
 
@@ -58,12 +60,15 @@ export function KnowledgeAutomationPanel({
   const [tasks, setTasks] = useState<KnowledgeBuildTask[]>(initialData?.tasks ?? [])
   const [versions, setVersions] = useState<KnowledgeVersion[]>(initialData?.versions ?? [])
   const [indexVersions, setIndexVersions] = useState<KnowledgeIndexVersion[]>(initialData?.indexVersions ?? [])
+  const [scopeMappings, setScopeMappings] = useState<CustomerMappingSummary[]>(initialData?.scopeMappings ?? [])
   const [versionDetails, setVersionDetails] = useState<Record<string, KnowledgeVersion>>({})
   const [actionNotice, setActionNotice] = useState<string | null>(null)
   const [actionRecords, setActionRecords] = useState<KnowledgePushRecord[]>([])
   const [isLoading, setIsLoading] = useState(Boolean(projectId) && !initialData)
   const [isSubmittingTask, setIsSubmittingTask] = useState(false)
   const [isMutatingVersionId, setIsMutatingVersionId] = useState<string | null>(null)
+  const loadRequestIdRef = useRef(0)
+  const activeProjectIdRef = useRef(projectId)
 
   const versionRows = useMemo(() => buildKnowledgeVersionRows(versions, indexVersions), [versions, indexVersions])
   const taskRows = useMemo(() => buildKnowledgeTaskRows(tasks), [tasks])
@@ -98,25 +103,60 @@ export function KnowledgeAutomationPanel({
   const loadKnowledgeData = useCallback(async () => {
     if (!projectId) return
 
+    const requestProjectId = projectId
+    const requestId = loadRequestIdRef.current + 1
+    loadRequestIdRef.current = requestId
     setIsLoading(true)
     try {
-      const [nextKnowledgeBase, nextTasks, nextVersions, nextIndexVersions] = await Promise.all([
+      const [nextKnowledgeBase, nextTasks, nextVersions, nextIndexVersions, nextScopeMappings] = await Promise.all([
         knowledgeApi.getKnowledgeBase(projectId),
         knowledgeApi.listKnowledgeTasks(projectId),
         knowledgeApi.listKnowledgeVersions(projectId),
         knowledgeApi.listKnowledgeIndexVersions(projectId),
+        knowledgeApi.listProjectCustomerMappings(projectId),
       ])
+
+      if (loadRequestIdRef.current !== requestId || activeProjectIdRef.current !== requestProjectId) {
+        return
+      }
 
       setKnowledgeBase(nextKnowledgeBase)
       setTasks(nextTasks)
       setVersions(nextVersions)
       setIndexVersions(nextIndexVersions)
+      setScopeMappings(nextScopeMappings)
     } catch (error) {
+      if (loadRequestIdRef.current !== requestId || activeProjectIdRef.current !== requestProjectId) {
+        return
+      }
       setActionNotice(error instanceof Error ? error.message : "加载知识库数据失败")
     } finally {
-      setIsLoading(false)
+      if (loadRequestIdRef.current === requestId && activeProjectIdRef.current === requestProjectId) {
+        setIsLoading(false)
+      }
     }
   }, [projectId])
+
+  useEffect(() => {
+    activeProjectIdRef.current = projectId
+    loadRequestIdRef.current += 1
+    setView("list")
+    setDetailState("risk")
+    setDetailMode("candidate")
+    setActiveTab("risk")
+    setSelectedKnowledgeVersionId(null)
+    setKnowledgeBase(initialData?.knowledgeBase ?? null)
+    setTasks(initialData?.tasks ?? [])
+    setVersions(initialData?.versions ?? [])
+    setIndexVersions(initialData?.indexVersions ?? [])
+    setScopeMappings(initialData?.scopeMappings ?? [])
+    setVersionDetails({})
+    setActionNotice(null)
+    setActionRecords([])
+    setIsSubmittingTask(false)
+    setIsMutatingVersionId(null)
+    setIsLoading(Boolean(projectId) && !initialData)
+  }, [projectId, initialData])
 
   useEffect(() => {
     if (!projectId) return
@@ -137,10 +177,13 @@ export function KnowledgeAutomationPanel({
 
     if (versionDetails[knowledgeVersionId]) return
 
+    const requestProjectId = activeProjectIdRef.current
     try {
       const version = await knowledgeApi.getKnowledgeVersion(knowledgeVersionId)
+      if (activeProjectIdRef.current !== requestProjectId) return
       setVersionDetails((current) => ({ ...current, [knowledgeVersionId]: version }))
     } catch (error) {
+      if (activeProjectIdRef.current !== requestProjectId) return
       setActionNotice(error instanceof Error ? error.message : "加载知识版本详情失败")
     }
   }
@@ -149,12 +192,14 @@ export function KnowledgeAutomationPanel({
     if (!projectId) return
 
     setIsSubmittingTask(true)
+    const requestProjectId = projectId
     try {
       let ensuredKnowledgeBase = knowledgeBase
       if (!ensuredKnowledgeBase) {
         ensuredKnowledgeBase = await knowledgeApi.createKnowledgeBase(projectId, {
           name: `${projectName} 知识库`,
         })
+        if (activeProjectIdRef.current !== requestProjectId) return
         setKnowledgeBase(ensuredKnowledgeBase)
       }
 
@@ -162,11 +207,13 @@ export function KnowledgeAutomationPanel({
         name: payload.name,
         taskType: payload.taskType,
         baseVersionId: payload.baseVersionId,
+        mappingId: payload.mappingId,
         documentIds: payload.documentIds,
         manualDrafts: payload.manualDrafts,
         repairQuestions: payload.repairQuestions,
       })
 
+      if (activeProjectIdRef.current !== requestProjectId) return
       await loadKnowledgeData()
       setVersionDetails((current) => ({ ...current, [result.version.id]: result.version }))
       setActionNotice(`已启动任务：${result.task.name}`)
@@ -181,8 +228,10 @@ export function KnowledgeAutomationPanel({
 
   async function handlePushStg(knowledgeVersionId: string) {
     setIsMutatingVersionId(knowledgeVersionId)
+    const requestProjectId = activeProjectIdRef.current
     try {
       await knowledgeApi.pushStg(knowledgeVersionId)
+      if (activeProjectIdRef.current !== requestProjectId) return
       setActionRecords((current) => [
         {
           action: "Push STG",
@@ -196,18 +245,24 @@ export function KnowledgeAutomationPanel({
       setActionNotice(`已 Push STG：${knowledgeVersionId}`)
       await loadKnowledgeData()
       const version = await knowledgeApi.getKnowledgeVersion(knowledgeVersionId)
+      if (activeProjectIdRef.current !== requestProjectId) return
       setVersionDetails((current) => ({ ...current, [knowledgeVersionId]: version }))
     } catch (error) {
+      if (activeProjectIdRef.current !== requestProjectId) return
       setActionNotice(error instanceof Error ? error.message : "Push STG 失败")
     } finally {
-      setIsMutatingVersionId(null)
+      if (activeProjectIdRef.current === requestProjectId) {
+        setIsMutatingVersionId(null)
+      }
     }
   }
 
   async function handlePushProd(knowledgeVersionId: string) {
     setIsMutatingVersionId(knowledgeVersionId)
+    const requestProjectId = activeProjectIdRef.current
     try {
       await knowledgeApi.pushProd(knowledgeVersionId)
+      if (activeProjectIdRef.current !== requestProjectId) return
       setActionRecords((current) => [
         {
           action: "Push Prod",
@@ -221,18 +276,24 @@ export function KnowledgeAutomationPanel({
       setActionNotice(`已 Push Prod：${knowledgeVersionId}`)
       await loadKnowledgeData()
       const version = await knowledgeApi.getKnowledgeVersion(knowledgeVersionId)
+      if (activeProjectIdRef.current !== requestProjectId) return
       setVersionDetails((current) => ({ ...current, [knowledgeVersionId]: version }))
     } catch (error) {
+      if (activeProjectIdRef.current !== requestProjectId) return
       setActionNotice(error instanceof Error ? error.message : "Push Prod 失败")
     } finally {
-      setIsMutatingVersionId(null)
+      if (activeProjectIdRef.current === requestProjectId) {
+        setIsMutatingVersionId(null)
+      }
     }
   }
 
   async function handleRollback(knowledgeVersionId: string) {
     setIsMutatingVersionId(knowledgeVersionId)
+    const requestProjectId = activeProjectIdRef.current
     try {
       await knowledgeApi.rollback(knowledgeVersionId)
+      if (activeProjectIdRef.current !== requestProjectId) return
       setActionRecords((current) => [
         {
           action: "回滚",
@@ -246,11 +307,15 @@ export function KnowledgeAutomationPanel({
       setActionNotice(`已提交回滚：${knowledgeVersionId}`)
       await loadKnowledgeData()
       const version = await knowledgeApi.getKnowledgeVersion(knowledgeVersionId)
+      if (activeProjectIdRef.current !== requestProjectId) return
       setVersionDetails((current) => ({ ...current, [knowledgeVersionId]: version }))
     } catch (error) {
+      if (activeProjectIdRef.current !== requestProjectId) return
       setActionNotice(error instanceof Error ? error.message : "回滚失败")
     } finally {
-      setIsMutatingVersionId(null)
+      if (activeProjectIdRef.current === requestProjectId) {
+        setIsMutatingVersionId(null)
+      }
     }
   }
 
@@ -301,6 +366,7 @@ export function KnowledgeAutomationPanel({
                   value: row.knowledgeVersionId,
                   label: `${row.knowledgeVersionId} / ${row.status}`,
                 }))}
+              scopeMappings={scopeMappings}
               isSubmitting={isSubmittingTask}
               onBack={() => setView("list")}
               onSubmit={(payload) => handleSubmitTask(payload)}

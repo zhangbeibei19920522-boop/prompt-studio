@@ -177,6 +177,144 @@ describe('knowledge routes', () => {
     }
   })
 
+  it('resolves task customer mappings from global settings by project customerKey', async () => {
+    const testContext = await setupKnowledgeRouteTest()
+
+    try {
+      const now = '2026-04-21T00:00:00.000Z'
+      testContext.db
+        .prepare('UPDATE projects SET customer_key = ? WHERE id = ?')
+        .run('customer-a', 'project-1')
+      testContext.db
+        .prepare('UPDATE global_settings SET customer_mappings_json = ? WHERE id = ?')
+        .run(
+          JSON.stringify([
+            {
+              id: 'mapping-customer-a',
+              customerKey: 'customer-a',
+              name: 'Customer A Mapping',
+              sourceFileName: 'customer-a.xlsx',
+              sourceFileHash: 'hash-a',
+              keyField: 'model',
+              scopeFields: ['series'],
+              rowCount: 1,
+              diagnostics: [],
+              records: [
+                {
+                  id: 'record-a',
+                  lookupKey: '65M550KU',
+                  scope: { series: 'M550' },
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              ],
+              createdAt: now,
+              updatedAt: now,
+            },
+            {
+              id: 'mapping-customer-b',
+              customerKey: 'customer-b',
+              name: 'Customer B Mapping',
+              sourceFileName: 'customer-b.xlsx',
+              sourceFileHash: 'hash-b',
+              keyField: 'model',
+              scopeFields: ['series'],
+              rowCount: 1,
+              diagnostics: [],
+              records: [
+                {
+                  id: 'record-b',
+                  lookupKey: 'Other',
+                  scope: { series: 'Other' },
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              ],
+              createdAt: now,
+              updatedAt: now,
+            },
+          ]),
+          'default',
+        )
+
+      const projectBaseRoute = await import('@/app/api/projects/[id]/knowledge-base/route')
+      const projectTaskRoute = await import('@/app/api/projects/[id]/knowledge-build-tasks/route')
+      const projectCustomerMappingsRoute = await import('@/app/api/projects/[id]/customer-mappings/route')
+
+      await projectBaseRoute.POST(
+        new Request('http://localhost', {
+          method: 'POST',
+          body: JSON.stringify({ name: 'Customer Support KB' }),
+        }),
+        { params: Promise.resolve({ id: 'project-1' }) },
+      )
+
+      const mappingsResponse = await projectCustomerMappingsRoute.GET(new Request('http://localhost'), {
+        params: Promise.resolve({ id: 'project-1' }),
+      })
+      const mappingsPayload = await mappingsResponse.json()
+
+      expect(mappingsResponse.status).toBe(200)
+      expect(mappingsPayload.data).toEqual([
+        expect.objectContaining({
+          id: 'mapping-customer-a',
+          customerKey: 'customer-a',
+          name: 'Customer A Mapping',
+        }),
+      ])
+
+      const createTaskResponse = await projectTaskRoute.POST(
+        new Request('http://localhost', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: 'Mapped Batch Update',
+            taskType: 'batch',
+            mappingId: 'mapping-customer-a',
+            documentIds: ['doc-1'],
+          }),
+        }),
+        { params: Promise.resolve({ id: 'project-1' }) },
+      )
+      const createTaskPayload = await createTaskResponse.json()
+
+      expect(createTaskResponse.status).toBe(201)
+      expect(createTaskPayload.data.task.input).toMatchObject({
+        mappingId: 'mapping-customer-a',
+        mappingRecords: [
+          expect.objectContaining({
+            id: 'record-a',
+            mappingId: 'mapping-customer-a',
+            lookupKey: '65M550KU',
+            scope: { series: 'M550' },
+          }),
+        ],
+      })
+
+      const rejectedTaskResponse = await projectTaskRoute.POST(
+        new Request('http://localhost', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: 'Wrong Customer Mapping',
+            taskType: 'batch',
+            mappingId: 'mapping-customer-b',
+            documentIds: ['doc-1'],
+          }),
+        }),
+        { params: Promise.resolve({ id: 'project-1' }) },
+      )
+      const rejectedTaskPayload = await rejectedTaskResponse.json()
+      const taskCount = testContext.db
+        .prepare('SELECT COUNT(*) as count FROM knowledge_build_tasks')
+        .get() as { count: number }
+
+      expect(rejectedTaskResponse.status).toBe(404)
+      expect(rejectedTaskPayload.error).toContain('mapping-customer-b')
+      expect(taskCount.count).toBe(1)
+    } finally {
+      testContext.cleanup()
+    }
+  })
+
   it('pushes a version to stg, promotes it to prod, and rolls back to a historical version', async () => {
     const testContext = await setupKnowledgeRouteTest()
 

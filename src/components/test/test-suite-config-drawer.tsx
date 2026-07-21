@@ -113,12 +113,12 @@ export function TestSuiteConfigDrawer({
       ...prompts.map((prompt) => ({
         id: `prompt:${prompt.id}`,
         label: prompt.title,
-        group: "Prompt",
+        group: "Prompt" as const,
       })),
       ...documents.map((document) => ({
         id: `document:${document.id}`,
         label: document.name,
-        group: "文档库",
+        group: "文档库" as const,
       })),
     ],
     [documents, prompts]

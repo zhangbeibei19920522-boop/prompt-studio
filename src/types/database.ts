@@ -8,6 +8,7 @@ export interface GlobalSettings {
   businessDescription: string
   businessGoal: string
   businessBackground: string
+  customerMappings: CustomerMapping[]
 }
 
 // 项目
@@ -18,6 +19,7 @@ export interface Project {
   businessDescription: string
   businessGoal: string
   businessBackground: string
+  customerKey: string
   createdAt: string
   updatedAt: string
 }
@@ -83,8 +85,36 @@ export interface KnowledgeRepairQuestionInput {
   direction: string
 }
 
+export interface KnowledgeScopeMappingRecord {
+  id: string
+  mappingId?: string
+  lookupKey: string
+  scope: Record<string, string>
+  createdAt?: string
+  updatedAt?: string
+}
+
+export interface CustomerMapping {
+  id: string
+  customerKey: string
+  name: string
+  sourceFileName: string
+  sourceFileHash: string
+  keyField: string
+  scopeFields: string[]
+  rowCount: number
+  diagnostics: Array<Record<string, unknown>>
+  records: KnowledgeScopeMappingRecord[]
+  createdAt: string
+  updatedAt: string
+}
+
+export type CustomerMappingSummary = Omit<CustomerMapping, 'records'>
+
 export interface KnowledgeTaskInput {
   documentIds: string[]
+  mappingId?: string | null
+  mappingRecords?: KnowledgeScopeMappingRecord[]
   manualDrafts: KnowledgeManualDraftInput[]
   repairQuestions: KnowledgeRepairQuestionInput[]
 }

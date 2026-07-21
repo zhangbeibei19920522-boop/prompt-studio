@@ -92,7 +92,7 @@ describe("main page workspace layout", () => {
     expect(source.indexOf('label: "清洗任务"')).toBeLessThan(source.indexOf('label: "版本管理"'))
     expect(source).toContain('section="versions"')
     expect(source).toContain('section="tasks"')
-    expect(source).toContain("key={knowledgeCanvasView}")
+    expect(source).toContain('key={`${knowledgeCanvasView}:${currentProject?.id ?? "none"}`}')
     expect(source).toContain("onModuleChildSelect")
     expect(source).not.toContain("功能开发中")
     expect(source).not.toContain('className="mb-4 flex rounded-lg border border-zinc-200 bg-zinc-50 p-1"')

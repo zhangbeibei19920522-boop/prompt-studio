@@ -96,6 +96,7 @@ export async function POST(
       name: body.name,
       taskType: body.taskType,
       baseVersionId: body.baseVersionId ?? null,
+      mappingId: body.mappingId ?? null,
       documentIds: body.documentIds ?? [],
       manualDrafts: body.manualDrafts ?? [],
       repairQuestions: body.repairQuestions ?? [],

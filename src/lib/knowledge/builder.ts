@@ -9,6 +9,7 @@ import type {
   KnowledgeProfileConfig,
   KnowledgeRepairQuestionInput,
   KnowledgeReviewStatus,
+  KnowledgeScopeMappingRecord,
   KnowledgeStageSummary,
 } from '@/types/database'
 
@@ -57,6 +58,8 @@ export interface BuildKnowledgeArtifactsInput {
   projectName: string
   profileKey: string
   profileConfig?: Partial<KnowledgeProfileConfig>
+  mappingId?: string | null
+  mappingRecords?: KnowledgeScopeMappingRecord[]
   sourceDocuments: Document[]
   manualDrafts?: KnowledgeManualDraftInput[]
   repairQuestions?: KnowledgeRepairQuestionInput[]
@@ -169,6 +172,8 @@ function buildSourceSummary(input: BuildKnowledgeArtifactsInput): Record<string,
   return {
     projectName: input.projectName,
     profileKey: input.profileKey,
+    mappingId: input.mappingId ?? null,
+    mappingRecordCount: input.mappingRecords?.length ?? 0,
     documentCount: input.sourceDocuments.length,
     manualDraftCount: input.manualDrafts?.length ?? 0,
     repairQuestionCount: input.repairQuestions?.length ?? 0,

@@ -15,9 +15,9 @@ import {
   updateKnowledgeBuildTask,
 } from '@/lib/db/repositories/knowledge-build-tasks'
 import { findDocumentById, findDocumentsByProject } from '@/lib/db/repositories/documents'
+import { getSettings } from '@/lib/db/repositories/settings'
 import {
   createKnowledgeIndexVersion,
-  findKnowledgeIndexVersionById,
   findKnowledgeIndexVersionByKnowledgeVersionId,
   findKnowledgeIndexVersionsByProject,
   updateKnowledgeIndexVersion,
@@ -38,10 +38,13 @@ import type {
   KnowledgeVersionPushResponse,
 } from '@/types/api'
 import type {
+  CustomerMapping,
+  CustomerMappingSummary,
   Document,
   KnowledgeBase,
   KnowledgeBuildTask,
   KnowledgeIndexVersion,
+  KnowledgeScopeMappingRecord,
   KnowledgeTaskInput,
   KnowledgeVersion,
 } from '@/types/database'
@@ -63,8 +66,67 @@ function writeJsonFile(filePath: string, data: unknown): void {
 function normalizeTaskInput(request: CreateKnowledgeBuildTaskRequest): KnowledgeTaskInput {
   return {
     documentIds: [...new Set(request.documentIds ?? [])],
+    mappingId: request.mappingId ?? null,
+    mappingRecords: [],
     manualDrafts: request.manualDrafts ?? [],
     repairQuestions: request.repairQuestions ?? [],
+  }
+}
+
+function summarizeCustomerMapping(mapping: CustomerMapping): CustomerMappingSummary {
+  return {
+    id: mapping.id,
+    customerKey: mapping.customerKey,
+    name: mapping.name,
+    sourceFileName: mapping.sourceFileName,
+    sourceFileHash: mapping.sourceFileHash,
+    keyField: mapping.keyField,
+    scopeFields: mapping.scopeFields,
+    rowCount: mapping.rowCount,
+    diagnostics: mapping.diagnostics,
+    createdAt: mapping.createdAt,
+    updatedAt: mapping.updatedAt,
+  }
+}
+
+function listCustomerMappingsForProject(projectId: string): CustomerMapping[] {
+  const project = findProjectById(projectId)
+  if (!project) {
+    throw new Error(`Project "${projectId}" was not found`)
+  }
+
+  if (!project.customerKey) {
+    return []
+  }
+
+  return getSettings().customerMappings.filter((mapping) => mapping.customerKey === project.customerKey)
+}
+
+function freezeCustomerMappingRecords(mapping: CustomerMapping): KnowledgeScopeMappingRecord[] {
+  return mapping.records.map((record) => ({
+    ...record,
+    mappingId: mapping.id,
+  }))
+}
+
+function resolveMappingForTask(projectId: string, input: KnowledgeTaskInput): KnowledgeTaskInput {
+  if (!input.mappingId) {
+    return {
+      ...input,
+      mappingId: null,
+      mappingRecords: [],
+    }
+  }
+
+  const mapping = listCustomerMappingsForProject(projectId).find((item) => item.id === input.mappingId)
+  if (!mapping) {
+    throw new Error(`Customer mapping "${input.mappingId}" was not found for project "${projectId}"`)
+  }
+
+  return {
+    ...input,
+    mappingId: mapping.id,
+    mappingRecords: freezeCustomerMappingRecords(mapping),
   }
 }
 
@@ -122,6 +184,10 @@ export function listKnowledgeBuildTasks(projectId: string): KnowledgeBuildTask[]
   return findKnowledgeBuildTasksByProject(projectId)
 }
 
+export function listProjectCustomerMappings(projectId: string): CustomerMappingSummary[] {
+  return listCustomerMappingsForProject(projectId).map(summarizeCustomerMapping)
+}
+
 export function listKnowledgeVersions(projectId: string): KnowledgeVersion[] {
   return findKnowledgeVersionsByProject(projectId)
 }
@@ -144,7 +210,7 @@ export function buildKnowledgeTaskForProject(
     throw new Error(`Knowledge base for project "${projectId}" was not found`)
   }
 
-  const input = normalizeTaskInput(request)
+  const input = resolveMappingForTask(projectId, normalizeTaskInput(request))
   const documents = resolveDocumentsForTask(projectId, request.taskType, input.documentIds)
 
   const task = createKnowledgeBuildTask({
@@ -170,6 +236,8 @@ export function buildKnowledgeTaskForProject(
       projectName: project.name,
       profileKey: knowledgeBase.profileKey,
       profileConfig: knowledgeBase.profileConfig,
+      mappingId: input.mappingId,
+      mappingRecords: input.mappingRecords,
       sourceDocuments: documents,
       manualDrafts: input.manualDrafts,
       repairQuestions: input.repairQuestions,

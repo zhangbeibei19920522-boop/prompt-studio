@@ -33,6 +33,7 @@ import type {
   ConversationAuditJob,
   ConversationAuditConversation,
   ConversationAuditTurn,
+  CustomerMappingSummary,
 } from '@/types/database'
 import type { CreateConversationAuditJobRequest } from '@/types/api'
 
@@ -85,7 +86,7 @@ export const settingsApi = {
 export const projectsApi = {
   list: () => fetchApi<Project[]>('/api/projects'),
   get: (id: string) => fetchApi<Project>(`/api/projects/${id}`),
-  create: (data: Omit<Project, 'id' | 'createdAt' | 'updatedAt'>) =>
+  create: (data: Omit<Project, 'id' | 'createdAt' | 'updatedAt' | 'customerKey'> & { customerKey?: string }) =>
     fetchApi<Project>('/api/projects', {
       method: 'POST',
       body: JSON.stringify(data),
@@ -322,6 +323,8 @@ export const knowledgeApi = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
+  listProjectCustomerMappings: (projectId: string) =>
+    fetchApi<CustomerMappingSummary[]>(`/api/projects/${projectId}/customer-mappings`),
   listKnowledgeVersions: (projectId: string) =>
     fetchApi<KnowledgeVersion[]>(`/api/projects/${projectId}/knowledge-versions`),
   listKnowledgeIndexVersions: (projectId: string) =>

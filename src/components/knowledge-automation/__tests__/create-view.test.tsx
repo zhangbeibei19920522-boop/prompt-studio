@@ -18,7 +18,7 @@ describe("CreateView", () => {
         }}
         sourceDocuments={[{ id: "doc-1", name: "HR-policy-2024.docx", type: "docx" }]}
         onBack={() => undefined}
-        onStart={() => undefined}
+        onSubmit={() => undefined}
       />
     )
 
@@ -52,7 +52,7 @@ describe("CreateView", () => {
         }}
         sourceDocuments={[{ id: "doc-1", name: "HR-policy-2024.docx", type: "docx" }]}
         onBack={() => undefined}
-        onStart={() => undefined}
+        onSubmit={() => undefined}
       />
     )
 
@@ -60,6 +60,62 @@ describe("CreateView", () => {
     expect(html).toContain("文档库选择文件")
     expect(html).toContain("已选择：1 个文件")
     expect(html).not.toContain("当前任务类型为全量重建，不需要选择版本。")
+  })
+
+  it("shows only the no-mapping option when customer mappings are empty", () => {
+    const html = renderToStaticMarkup(
+      <CreateView
+        customer={{
+          id: "techflow",
+          name: "客服项目",
+          hasKnowledgeBase: true,
+          knowledgeBaseName: "客服项目 知识库",
+          currentVersion: "kv-prod",
+        }}
+        sourceDocuments={[{ id: "doc-1", name: "HR-policy-2024.docx", type: "docx" }]}
+        scopeMappings={[]}
+        onBack={() => undefined}
+        onSubmit={() => undefined}
+      />
+    )
+
+    expect(html).toContain("Customer mapping")
+    expect(html).toContain("不使用映射表")
+    expect(html).not.toContain("Legacy Project Mapping")
+  })
+
+  it("renders current customer mapping summaries from props", () => {
+    const html = renderToStaticMarkup(
+      <CreateView
+        customer={{
+          id: "techflow",
+          name: "客服项目",
+          hasKnowledgeBase: true,
+          knowledgeBaseName: "客服项目 知识库",
+          currentVersion: "kv-prod",
+        }}
+        sourceDocuments={[{ id: "doc-1", name: "HR-policy-2024.docx", type: "docx" }]}
+        scopeMappings={[
+          {
+            id: "mapping-customer-a",
+            customerKey: "customer-a",
+            name: "Customer A Mapping",
+            sourceFileName: "mapping.xlsx",
+            sourceFileHash: "hash-a",
+            keyField: "model",
+            scopeFields: ["series", "region"],
+            rowCount: 2,
+            diagnostics: [],
+            createdAt: "2026-04-22T08:00:00.000Z",
+            updatedAt: "2026-04-22T08:00:00.000Z",
+          },
+        ]}
+        onBack={() => undefined}
+        onSubmit={() => undefined}
+      />
+    )
+
+    expect(html).toContain("Customer A Mapping / 2 条 / model")
   })
 
   it("keeps manual supplement and repair interactions while hiding version selection for full rebuild", () => {
@@ -106,6 +162,10 @@ describe("CreateView", () => {
     expect(source).toContain("全选")
     expect(source).toContain("取消全选")
     expect(source).toContain("requiresDocuments")
+    expect(source).toContain("effectiveSelectedMappingId")
+    expect(source).toContain("scopeMappings.some")
+    expect(source).toContain("mappingId: effectiveSelectedMappingId || null")
+    expect(source).toContain("selectedScopeMapping")
     expect(source).toContain("启动任务")
     expect(source).not.toContain("参考历史维护")
     expect(source).not.toContain("任务配置确认")

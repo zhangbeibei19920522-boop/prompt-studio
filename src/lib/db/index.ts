@@ -268,6 +268,8 @@ export function getDb(): Database.Database {
   migrateConversationAuditJobsTable(db)
   repairConversationAuditChildTableReferences(db)
   ensureConversationAuditConversationColumns(db)
+  ensureColumn(db, 'global_settings', 'customer_mappings_json', "TEXT NOT NULL DEFAULT '[]'")
+  ensureColumn(db, 'projects', 'customer_key', "TEXT NOT NULL DEFAULT ''")
   ensureColumn(
     db,
     'test_suites',

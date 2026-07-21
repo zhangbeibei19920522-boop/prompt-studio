@@ -11,7 +11,8 @@ CREATE TABLE IF NOT EXISTS global_settings (
   base_url TEXT NOT NULL DEFAULT '',
   business_description TEXT NOT NULL DEFAULT '',
   business_goal TEXT NOT NULL DEFAULT '',
-  business_background TEXT NOT NULL DEFAULT ''
+  business_background TEXT NOT NULL DEFAULT '',
+  customer_mappings_json TEXT NOT NULL DEFAULT '[]'
 );
 
 -- Ensure single row exists
@@ -24,6 +25,7 @@ CREATE TABLE IF NOT EXISTS projects (
   business_description TEXT NOT NULL DEFAULT '',
   business_goal TEXT NOT NULL DEFAULT '',
   business_background TEXT NOT NULL DEFAULT '',
+  customer_key TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );

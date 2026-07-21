@@ -728,4 +728,20 @@ describe("KnowledgeAutomationPanel", () => {
     expect(detailSource).toContain("updatedAt")
     expect(detailSource).not.toContain("grid gap-3 border-t border-slate-100 p-4 md:grid-cols-3")
   })
+
+  it("loads create-task mappings from project customer mappings and guards project switches", () => {
+    const panelSource = readFileSync(
+      join(process.cwd(), "src/components/knowledge-automation/knowledge-automation-panel.tsx"),
+      "utf8"
+    )
+
+    expect(panelSource).toContain("knowledgeApi.listProjectCustomerMappings")
+    expect(panelSource).toContain("scopeMappings={scopeMappings}")
+    expect(panelSource).toContain("mappingId: payload.mappingId")
+    expect(panelSource).toContain("loadRequestIdRef")
+    expect(panelSource).toContain("activeProjectIdRef.current !== requestProjectId")
+    expect(panelSource).toContain("setScopeMappings(initialData?.scopeMappings ?? [])")
+    expect(panelSource).toContain("setVersionDetails({})")
+    expect(panelSource).toContain("setSelectedKnowledgeVersionId(null)")
+  })
 })

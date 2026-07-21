@@ -5,6 +5,7 @@ import type {
   KnowledgeIndexVersion,
   KnowledgeManualDraftInput,
   KnowledgeRepairQuestionInput,
+  KnowledgeScopeMappingRecord,
   KnowledgeStageSummary,
   KnowledgeTaskType,
   KnowledgeVersion,
@@ -31,7 +32,9 @@ export interface ApiResponse<T> {
 }
 
 // 创建/更新请求类型
-export type CreateProjectRequest = Omit<Project, 'id' | 'createdAt' | 'updatedAt'>
+export type CreateProjectRequest = Omit<Project, 'id' | 'createdAt' | 'updatedAt' | 'customerKey'> & {
+  customerKey?: string
+}
 export type UpdateProjectRequest = Partial<CreateProjectRequest>
 
 export type CreatePromptRequest = Omit<Prompt, 'id' | 'version' | 'createdAt' | 'updatedAt'>
@@ -170,6 +173,8 @@ export interface CreateKnowledgeBuildTaskRequest {
   name: string
   taskType: KnowledgeTaskType
   baseVersionId?: string | null
+  mappingId?: string | null
+  mappingRecords?: KnowledgeScopeMappingRecord[]
   documentIds?: string[]
   manualDrafts?: KnowledgeManualDraftInput[]
   repairQuestions?: KnowledgeRepairQuestionInput[]

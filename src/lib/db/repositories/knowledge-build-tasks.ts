@@ -26,11 +26,25 @@ interface KnowledgeBuildTaskRow {
 
 const EMPTY_TASK_INPUT: KnowledgeTaskInput = {
   documentIds: [],
+  mappingId: null,
+  mappingRecords: [],
   manualDrafts: [],
   repairQuestions: [],
 }
 
+function normalizeTaskInput(input: KnowledgeTaskInput): KnowledgeTaskInput {
+  return {
+    documentIds: input.documentIds ?? [],
+    mappingId: input.mappingId ?? null,
+    mappingRecords: input.mappingRecords ?? [],
+    manualDrafts: input.manualDrafts ?? [],
+    repairQuestions: input.repairQuestions ?? [],
+  }
+}
+
 function mapRowToKnowledgeBuildTask(row: KnowledgeBuildTaskRow): KnowledgeBuildTask {
+  const input = row.input_json ? (JSON.parse(row.input_json) as KnowledgeTaskInput) : EMPTY_TASK_INPUT
+
   return {
     id: row.id,
     projectId: row.project_id,
@@ -43,7 +57,7 @@ function mapRowToKnowledgeBuildTask(row: KnowledgeBuildTaskRow): KnowledgeBuildT
     currentStep: row.current_step,
     progress: row.progress,
     baseVersionId: row.base_version_id,
-    input: row.input_json ? (JSON.parse(row.input_json) as KnowledgeTaskInput) : EMPTY_TASK_INPUT,
+    input: normalizeTaskInput(input),
     stageSummary: row.stage_summary_json ? (JSON.parse(row.stage_summary_json) as KnowledgeStageSummary) : null,
     errorMessage: row.error_message,
     createdAt: row.created_at,
@@ -180,4 +194,3 @@ export function updateKnowledgeBuildTask(
   db.prepare(`UPDATE knowledge_build_tasks SET ${fields.join(', ')} WHERE id = ?`).run(...values)
   return findKnowledgeBuildTaskById(id)
 }
-

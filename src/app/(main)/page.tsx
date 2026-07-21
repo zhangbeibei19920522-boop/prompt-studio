@@ -623,7 +623,9 @@ export default function MainPage() {
     return () => window.clearInterval(timer)
   }, [currentProjectId, hasActiveTestSuiteGenerationJob, refreshTestSuiteGenerationJobs, refreshTestSuites])
 
-  const handleCreateProject = async (data: Omit<Project, "id" | "createdAt" | "updatedAt">) => {
+  const handleCreateProject = async (
+    data: Omit<Project, "id" | "createdAt" | "updatedAt" | "customerKey"> & { customerKey?: string },
+  ) => {
     try {
       const created = await projectsApi.create(data)
       setProjects((prev) => [...prev, created])
@@ -1511,7 +1513,7 @@ export default function MainPage() {
           </>
         ) : knowledgeCanvasView === "versions" ? (
           <KnowledgeAutomationPanel
-            key={knowledgeCanvasView}
+            key={`${knowledgeCanvasView}:${currentProject?.id ?? "none"}`}
             projectId={currentProject?.id ?? null}
             projectName={currentProject?.name ?? "当前项目"}
             section="versions"
@@ -1523,7 +1525,7 @@ export default function MainPage() {
           />
         ) : (
           <KnowledgeAutomationPanel
-            key={knowledgeCanvasView}
+            key={`${knowledgeCanvasView}:${currentProject?.id ?? "none"}`}
             projectId={currentProject?.id ?? null}
             projectName={currentProject?.name ?? "当前项目"}
             section="tasks"
