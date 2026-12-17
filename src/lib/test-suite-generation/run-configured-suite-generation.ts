@@ -101,7 +101,7 @@ export async function runConfiguredTestSuiteGenerationJob(data: {
     }
 
     const casesToPersist =
-      request.section === 'full-flow' && request.conversationMode === 'multi-turn'
+      request.targetType !== 'online-bot' && request.section === 'full-flow' && request.conversationMode === 'multi-turn'
         ? await enrichGeneratedCasesForSuite(persistedSuite, generatedSuite.cases)
         : generatedSuite.cases
 

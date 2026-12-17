@@ -138,7 +138,8 @@ export async function POST(
         { status: 400 }
       )
     }
-    if (!body.expectedOutput) {
+    const onlineBot = findTestSuiteById(testSuiteId)?.config.targetType === 'online-bot'
+    if (!body.expectedOutput && !onlineBot) {
       return NextResponse.json(
         { success: false, data: null, error: 'Field "expectedOutput" is required' },
         { status: 400 }
@@ -152,7 +153,8 @@ export async function POST(
       title: enrichedCase.title,
       context: enrichedCase.context,
       input: enrichedCase.input,
-      expectedOutput: enrichedCase.expectedOutput,
+      expectedOutput: enrichedCase.expectedOutput ?? '',
+      ...(onlineBot && body.metadata ? { metadata: body.metadata } : {}),
       expectedOutputDiagnostics: enrichedCase.expectedOutputDiagnostics,
       expectedIntent: enrichedCase.expectedIntent,
       sortOrder: enrichedCase.sortOrder,

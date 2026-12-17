@@ -77,6 +77,8 @@ export interface ApplyPromptRequest {
 
 // 测试集请求类型
 export interface CreateTestSuiteRequest {
+  onlineBotAgentId?: string
+  targetType?: 'online-bot'
   section?: TestGenerationSection
   name: string
   description?: string
@@ -86,6 +88,7 @@ export interface CreateTestSuiteRequest {
 }
 
 export interface GenerateConfiguredTestSuiteRequest {
+  onlineBotAgentId?: string
   section: TestGenerationSection
   suiteName: string
   suiteLanguage: 'zh' | 'en'
@@ -121,6 +124,7 @@ export interface UpdateTestSuiteRequest {
 }
 
 export interface CreateTestCaseRequest {
+  metadata?: Record<string, unknown>
   title: string
   context?: string
   input: string
@@ -131,6 +135,7 @@ export interface CreateTestCaseRequest {
 }
 
 export interface UpdateTestCaseRequest {
+  metadata?: Record<string, unknown>
   title?: string
   context?: string
   input?: string

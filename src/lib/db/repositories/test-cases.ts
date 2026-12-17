@@ -11,6 +11,7 @@ interface TestCaseRow {
   expected_output: string
   expected_output_diagnostics: string | null
   expected_intent: string | null
+  metadata_json: string | null
   generation_metadata_json: string | null
   sort_order: number
 }
@@ -32,6 +33,7 @@ function mapRowToTestCase(row: TestCaseRow): TestCase {
       }
     })(),
     expectedIntent: row.expected_intent,
+    ...(row.metadata_json ? { metadata: JSON.parse(row.metadata_json) } : {}),
     generationMetadata: (() => {
       if (!row.generation_metadata_json) return null
       try {
@@ -66,6 +68,7 @@ export function createTestCase(data: {
   expectedOutput: string
   expectedOutputDiagnostics?: TestCase['expectedOutputDiagnostics']
   expectedIntent?: string | null
+  metadata?: TestCase['metadata']
   generationMetadata?: TestCase['generationMetadata']
   sortOrder?: number
 }): TestCase {
@@ -90,10 +93,11 @@ export function createTestCase(data: {
       expected_output,
       expected_output_diagnostics,
       expected_intent,
+      metadata_json,
       generation_metadata_json,
       sort_order
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     data.testSuiteId,
@@ -103,6 +107,7 @@ export function createTestCase(data: {
     data.expectedOutput,
     data.expectedOutputDiagnostics ? JSON.stringify(data.expectedOutputDiagnostics) : null,
     data.expectedIntent ?? null,
+    data.metadata ? JSON.stringify(data.metadata) : null,
     data.generationMetadata ? JSON.stringify(data.generationMetadata) : null,
     sortOrder
   )
@@ -116,6 +121,7 @@ export function createTestCase(data: {
     expectedOutput: data.expectedOutput,
     expectedOutputDiagnostics: data.expectedOutputDiagnostics ?? null,
     expectedIntent: data.expectedIntent ?? null,
+    ...(data.metadata ? { metadata: data.metadata } : {}),
     generationMetadata: data.generationMetadata ?? null,
     sortOrder,
   }
@@ -130,6 +136,7 @@ export function updateTestCase(
     expectedOutput?: string
     expectedOutputDiagnostics?: TestCase['expectedOutputDiagnostics']
     expectedIntent?: string | null
+    metadata?: TestCase['metadata']
     generationMetadata?: TestCase['generationMetadata']
     sortOrder?: number
   }
@@ -167,6 +174,10 @@ export function updateTestCase(
     fields.push('expected_intent = ?')
     values.push(data.expectedIntent)
   }
+  if (data.metadata !== undefined) {
+    fields.push('metadata_json = ?')
+    values.push(JSON.stringify(data.metadata))
+  }
   if (data.generationMetadata !== undefined) {
     fields.push('generation_metadata_json = ?')
     values.push(data.generationMetadata ? JSON.stringify(data.generationMetadata) : null)
@@ -199,6 +210,7 @@ export function createTestCasesBatch(
     expectedOutput: string
     expectedOutputDiagnostics?: TestCase['expectedOutputDiagnostics']
     expectedIntent?: string | null
+    metadata?: TestCase['metadata']
     generationMetadata?: TestCase['generationMetadata']
     sortOrder?: number
   }[]
@@ -220,10 +232,11 @@ export function createTestCasesBatch(
       expected_output,
       expected_output_diagnostics,
       expected_intent,
+      metadata_json,
       generation_metadata_json,
       sort_order
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
 
   const created: TestCase[] = []
@@ -241,6 +254,7 @@ export function createTestCasesBatch(
         c.expectedOutput ?? '',
         c.expectedOutputDiagnostics ? JSON.stringify(c.expectedOutputDiagnostics) : null,
         c.expectedIntent ?? null,
+        c.metadata ? JSON.stringify(c.metadata) : null,
         c.generationMetadata ? JSON.stringify(c.generationMetadata) : null,
         sortOrder
       )
@@ -253,6 +267,7 @@ export function createTestCasesBatch(
         expectedOutput: c.expectedOutput,
         expectedOutputDiagnostics: c.expectedOutputDiagnostics ?? null,
         expectedIntent: c.expectedIntent ?? null,
+        ...(c.metadata ? { metadata: c.metadata } : {}),
         generationMetadata: c.generationMetadata ?? null,
         sortOrder,
       })
@@ -273,6 +288,7 @@ export function replaceTestCasesForSuite(
     expectedOutput: string
     expectedOutputDiagnostics?: TestCase['expectedOutputDiagnostics']
     expectedIntent?: string | null
+    metadata?: TestCase['metadata']
     generationMetadata?: TestCase['generationMetadata']
     sortOrder?: number
   }[]

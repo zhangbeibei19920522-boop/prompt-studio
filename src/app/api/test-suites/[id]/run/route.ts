@@ -1,3 +1,4 @@
+import { startFullFlow } from '@/lib/test-runs/full-flow'
 import { NextRequest, NextResponse } from 'next/server'
 import { findTestSuiteById, updateTestSuite } from '@/lib/db/repositories/test-suites'
 import { findTestCasesBySuite } from '@/lib/db/repositories/test-cases'
@@ -31,6 +32,10 @@ export async function POST(
         { success: false, data: null, error: 'Test suite has no test cases' },
         { status: 400 }
       )
+    }
+
+    if (suite.config?.targetType === 'online-bot') {
+      return startFullFlow(suite, cases, body.caseId)
     }
 
     const entryPromptId =

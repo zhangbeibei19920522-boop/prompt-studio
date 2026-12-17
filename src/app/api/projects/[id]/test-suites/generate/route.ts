@@ -1,3 +1,6 @@
+import { resolveOnlineBotSuiteConfig, OnlineBotBindingError } from '@/lib/test-suite-generation/online-bot-binding'
+import { findDocumentById } from '@/lib/db/repositories/documents'
+import { findPromptById } from '@/lib/db/repositories/prompts'
 import { NextRequest, NextResponse } from 'next/server'
 
 import { createTestSuiteGenerationJob } from '@/lib/db/repositories/test-suite-generation-jobs'
@@ -78,7 +81,19 @@ export async function POST(
       )
     }
 
-    if (body.section === 'full-flow' && body.structure === 'single' && !body.promptId) {
+    const online = body.targetType === 'online-bot'
+    if (online && (
+      body.section !== 'full-flow' || body.structure !== 'single' || body.promptId || body.routingConfig ||
+      !Number.isInteger(body.caseCount) || body.generationSourceIds.some(source => {
+        if (source.startsWith('document:')) return findDocumentById(source.slice(9))?.projectId !== projectId
+        if (source.startsWith('prompt:')) return findPromptById(source.slice(7))?.projectId !== projectId
+        return true
+      })
+    )) {
+      return NextResponse.json({ success: false, data: null, error: 'Invalid generation sources or target' }, { status: 400 })
+    }
+
+    if (!online && body.section === 'full-flow' && body.structure === 'single' && !body.promptId) {
       return NextResponse.json(
         { success: false, data: null, error: 'promptId is required for single full-flow tests' },
         { status: 400 }
@@ -116,6 +131,7 @@ export async function POST(
 
     const generationRequest = body as GenerateConfiguredTestSuiteRequest
     const suite = createTestSuite({
+      ...(online ? { config: resolveOnlineBotSuiteConfig(projectId, body.onlineBotAgentId) } : {}),
       projectId,
       section: generationRequest.section,
       name: buildPendingSuiteName(generationRequest),
@@ -155,6 +171,9 @@ export async function POST(
       { status: 202 }
     )
   } catch (err) {
+    if (err instanceof OnlineBotBindingError) {
+      return NextResponse.json({ success: false, data: null, error: err.message }, { status: 400 })
+    }
     console.error('[POST /api/projects/[id]/test-suites/generate]', err)
     return NextResponse.json(
       {

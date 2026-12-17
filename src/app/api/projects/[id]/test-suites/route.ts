@@ -1,3 +1,4 @@
+import { resolveOnlineBotSuiteConfig, OnlineBotBindingError } from '@/lib/test-suite-generation/online-bot-binding'
 import { NextRequest, NextResponse } from 'next/server'
 import { findTestSuitesByProject, createTestSuite } from '@/lib/db/repositories/test-suites'
 
@@ -33,7 +34,12 @@ export async function POST(
       )
     }
 
+    const online = body.targetType === 'online-bot'
+    if (online && (body.section !== 'full-flow' || typeof body.name !== 'string' || !body.name.trim())) {
+      return NextResponse.json({ success: false, data: null, error: 'Invalid full-flow suite' }, { status: 400 })
+    }
     const data = createTestSuite({
+      ...(online ? { config: resolveOnlineBotSuiteConfig(id, body.onlineBotAgentId) } : {}),
       projectId: id,
       section: body.section,
       name: body.name,
@@ -44,6 +50,9 @@ export async function POST(
     })
     return NextResponse.json({ success: true, data, error: null }, { status: 201 })
   } catch (err) {
+    if (err instanceof OnlineBotBindingError) {
+      return NextResponse.json({ success: false, data: null, error: err.message }, { status: 400 })
+    }
     console.error('[POST /api/projects/[id]/test-suites]', err)
     return NextResponse.json(
       { success: false, data: null, error: 'Failed to create test suite' },

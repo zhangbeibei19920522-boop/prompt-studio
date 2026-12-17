@@ -70,6 +70,9 @@ export async function DELETE(
       )
     }
 
+    if (existing.config?.targetType === 'online-bot' && existing.status === 'running') {
+      return NextResponse.json({ success: false, data: null, error: 'Stop the test before deleting this suite' }, { status: 409 })
+    }
     deleteTestSuite(id)
     return NextResponse.json({ success: true, data: null, error: null })
   } catch (err) {

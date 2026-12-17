@@ -443,8 +443,17 @@ export interface SessionExtractionProgress {
   updatedAt: string
 }
 
+export * from './full-flow'
+
 // 测试集配置
 export interface TestSuiteConfig {
+  targetType?: 'online-bot'
+  onlineBotCustomerClient?: string
+  onlineBotEnvironment?: import('./full-flow').OnlineBotEnvironment
+  onlineBotLivechatModel?: string
+  onlineBotAgentId?: string
+  onlineBotAgentName?: string
+  onlineBotRuntime?: import('./full-flow').OnlineBotRuntime
   provider: string
   model: string
   apiKey: string
@@ -455,7 +464,7 @@ export type TestSuiteWorkflowMode = 'single' | 'routing'
 export type TestGenerationSection = 'full-flow' | 'unit'
 export type TestGenerationStructure = 'single' | 'multi'
 export type TestConversationMode = 'single-turn' | 'multi-turn'
-export type TestGenerationTargetType = 'prompt' | 'index-version'
+export type TestGenerationTargetType = 'prompt' | 'index-version' | 'online-bot'
 export type TestDocumentRouteMode = 'rag' | 'non-r'
 export type TestRoutingTargetType = 'prompt' | 'index-version'
 export type TestSuiteGenerationJobStatus = 'queued' | 'running' | 'completed' | 'failed'
@@ -539,6 +548,7 @@ export interface TestSuiteGenerationJob {
 
 // 测试用例
 export interface TestCase {
+  metadata?: Record<string, unknown>
   id: string
   testSuiteId: string
   title: string
@@ -553,6 +563,10 @@ export interface TestCase {
 
 // 单条测试结果
 export interface TestCaseResult {
+  cid?: string
+  testCaseSnapshot?: TestCase
+  onlineBotTurns?: import('./full-flow').OnlineBotTurn[]
+  reviewStatus?: 'pending' | 'manual' | 'evaluated' | 'error'
   testCaseId: string
   actualOutput: string
   actualIntent?: string | null

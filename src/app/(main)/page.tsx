@@ -36,6 +36,8 @@ import {
   TestSuiteConfigDrawer,
   type TestSuiteConfigSubmitPayload,
 } from "@/components/test/test-suite-config-drawer"
+import { TestSuiteConfigDrawer as FullFlowConfigDrawer, type TestSuiteConfigSubmitPayload as FullFlowPayload } from "@/components/test/full-flow/test-suite-config-drawer"
+import { FullFlowDetail } from "@/components/test/full-flow/test-suite-detail"
 import { TestSuiteDetail } from "@/components/test/test-suite-detail"
 import { TestSuiteGenerationStatus } from "@/components/test/test-suite-generation-status"
 import { TestSuiteRunStatus } from "@/components/test/test-suite-run-status"
@@ -163,7 +165,7 @@ function getAuditStatusLabel(status: string): string {
 }
 
 function getTestSectionLabel(section: TestCanvasSection): string {
-  return section === "unit" ? "单元测试" : "全流程测试"
+  return section === "unit" ? "单元测试" : "Full-flow Tests"
 }
 
 function getLibraryBadgeClass(status: string): string {
@@ -500,6 +502,8 @@ export default function MainPage() {
   const [deletingTestSuite, setDeletingTestSuite] = useState(false)
   const [testCanvasView, setTestCanvasView] = useState<TestCanvasView>("list")
   const [testCanvasSection, setTestCanvasSection] = useState<TestCanvasSection>("full-flow")
+  const [testSuiteQuery, setTestSuiteQuery] = useState("")
+  const [pendingAddCaseSuiteId, setPendingAddCaseSuiteId] = useState<string | null>(null)
   const [testSuiteConfigDrawerOpen, setTestSuiteConfigDrawerOpen] = useState(false)
   const [auditCanvasView, setAuditCanvasView] = useState<AuditCanvasView>("list")
   const [knowledgeCanvasView, setKnowledgeCanvasView] = useState<KnowledgeCanvasView>("documents")
@@ -517,13 +521,37 @@ export default function MainPage() {
 
   const currentProject = projects.find((project) => project.id === currentProjectId) ?? null
   const currentSuite = testSuites.find((suite) => suite.id === currentTestSuiteId) ?? null
-  const visibleTestSuites = useMemo(
+  const businessRulesDocument = documents.find(doc =>
+    doc.projectId === currentProjectId && /^(?:business[-_ ]rules|业务规则)\.md$/i.test(doc.name)
+  )
+  const sectionTestSuites = useMemo(
     () =>
       testSuites.filter(
         (suite) => (suite.section ?? "full-flow") === testCanvasSection
       ),
     [testCanvasSection, testSuites]
   )
+  const visibleTestSuites = useMemo(() => {
+    const query = testCanvasSection === "full-flow" ? testSuiteQuery.trim().toLowerCase() : ""
+    if (!query) return sectionTestSuites
+
+    return sectionTestSuites.filter((suite) => {
+      const haystack = [
+        suite.name,
+        suite.description,
+        suite.id,
+        getTestStatusLabel(suite.status),
+        getWorkflowLabel(suite.workflowMode),
+        suite.status,
+        suite.config?.targetType ?? "",
+        suite.config?.onlineBotCustomerClient ?? "",
+        suite.config?.onlineBotAgentName ?? "",
+        suite.promptId ?? "",
+        prompts.find(prompt => prompt.id === suite.promptId)?.title ?? "",
+      ].join(" ").toLowerCase()
+      return haystack.includes(query)
+    })
+  }, [sectionTestSuites, testSuiteQuery, testCanvasSection, prompts])
   const generationJobsBySuiteId = useMemo(() => {
     const nextMap = new Map<string, TestSuiteGenerationJob>()
     for (const job of testSuiteGenerationJobs) {
@@ -583,6 +611,8 @@ export default function MainPage() {
     setConversationAuditCreateMode(false)
     setCurrentConversationAuditData(null)
     setTestCanvasView("list")
+    setTestSuiteQuery("")
+    setPendingAddCaseSuiteId(null)
     setTestCanvasSection("full-flow")
     setTestSuiteConfigDrawerOpen(false)
     setAuditCanvasView("list")
@@ -1026,6 +1056,7 @@ export default function MainPage() {
     setCurrentTestRun(null)
     setTestCanvasView("list")
     setActiveModuleId("test")
+    setTestSuiteQuery("")
     setTestSuiteConfigDrawerOpen(true)
   }
 
@@ -1055,9 +1086,48 @@ export default function MainPage() {
     }
   }
 
+  const handleCreateFullFlow = async (data: FullFlowPayload) => {
+    if (!currentProjectId) throw new Error("Select a project first.")
+    if (data.creationMode === "llm") {
+      const generated = await testSuitesApi.generateConfigured(currentProjectId, {
+        ...data,
+        suiteName: data.name,
+        suiteLanguage: "zh",
+        generationDocumentRouteModes: data.generationSourceIds
+          .filter(id => id.startsWith("document:"))
+          .map(id => ({ documentId: id.slice(9), routeMode: "non-r" as const })),
+      })
+      setTestSuites(items => [generated.suite, ...items.filter(item => item.id !== generated.suite.id)])
+      setTestSuiteGenerationJobs(items => [generated.job, ...items.filter(item => item.id !== generated.job.id)])
+      setTestCanvasView("list")
+    } else {
+      const { suite, cases } = data.creationMode === "conversation"
+        ? await testSuitesApi.importConversations(currentProjectId, {
+            name: data.name, conversationIds: data.conversationIds ?? [], onlineBotAgentId: data.onlineBotAgentId,
+          })
+        : {
+            suite: await testSuitesApi.create(currentProjectId, {
+              section: "full-flow", name: data.name, description: "Manually created online Bot test set",
+              targetType: "online-bot", workflowMode: "single", onlineBotAgentId: data.onlineBotAgentId,
+            }),
+            cases: [],
+          }
+      setTestSuites(items => [suite, ...items.filter(item => item.id !== suite.id)])
+      setCurrentTestSuiteId(suite.id)
+      setPendingAddCaseSuiteId(data.creationMode === "manual" ? suite.id : null)
+      setCurrentTestCases(cases)
+      setCurrentTestRun(null)
+      setTestCanvasView("detail")
+    }
+    setTestSuiteConfigDrawerOpen(false)
+    setTestMode(false)
+  }
+
   const handleTestSuiteClick = async (id: string) => {
     try {
       const data = await testSuitesApi.get(id)
+      setTestCanvasSection(data.section ?? "full-flow")
+      setPendingAddCaseSuiteId(null)
       setCurrentTestSuiteId(id)
       setCurrentTestCases(data.cases)
       setTestMode(false)
@@ -1277,6 +1347,8 @@ export default function MainPage() {
   }
 
   function getTestSuiteMeta(suite: TestSuite) {
+    if (suite.config?.onlineBotRuntime === "livekit-cloud") return "LiveKit Cloud · " + suite.config.onlineBotAgentName
+    if (suite.config?.targetType === "online-bot") return "Online Bot · STG · " + suite.config.onlineBotCustomerClient
     const description = suite.description.trim()
     if (description) {
       return description
@@ -1512,21 +1584,46 @@ export default function MainPage() {
   const testSuiteDeleteDescription = `确定要删除测试集「${testSuitePendingDelete?.name ?? ""}」吗？此操作无法撤销。`
 
   function renderTestCanvasList() {
+    const fullFlow = testCanvasSection === "full-flow"
     return (
       <div>
         <CanvasDetailHeader
           title={getTestSectionLabel(testCanvasSection)}
-          subtitle={`${visibleTestSuites.length} 个测试资产`}
+          subtitle={fullFlow ? `${sectionTestSuites.length} test assets` : visibleTestSuites.length + " 个测试资产"}
           actions={
-            <Button variant="outline" size="sm" onClick={handleNewTestSuite}>
+            <Button variant="outline" size="sm" disabled={!currentProjectId} onClick={handleNewTestSuite}>
               <Plus className="size-4" />
-              新建测试集
+              {fullFlow ? "New Test Suite" : "新建测试集"}
             </Button>
           }
         />
+
+        {fullFlow && <div className="mb-4 flex items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2">
+          <Search className="size-4 text-zinc-400" />
+          <input
+            value={testSuiteQuery}
+            onChange={(event) => setTestSuiteQuery(event.target.value)}
+            placeholder="Search test suite name, description, status, or target..."
+            className="w-full bg-transparent text-sm outline-none placeholder:text-zinc-400"
+          />
+          {testSuiteQuery.trim() ? (
+            <button
+              type="button"
+              onClick={() => setTestSuiteQuery("")}
+              className="shrink-0 rounded-md px-2 py-1 text-xs text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+            >
+              Clear
+            </button>
+          ) : null}
+        </div>}
+
         {visibleTestSuites.length === 0 ? (
           <div className="rounded-lg border border-dashed border-zinc-300 bg-zinc-50 p-6 text-sm text-zinc-500">
-            还没有测试集。点击右上角新建测试集后，在右侧抽屉里完成配置。
+            {!fullFlow ? "还没有测试集。点击右上角新建测试集后，在右侧抽屉里完成配置。"
+              : !currentProjectId ? "Select or create a project to add test suites."
+              : sectionTestSuites.length === 0
+              ? "No test suites yet. Click New Test Suite in the upper right, then complete configuration in the right drawer."
+              : "No test suites match the current search."}
           </div>
         ) : (
           visibleTestSuites.map((suite) => (
@@ -1569,6 +1666,22 @@ export default function MainPage() {
       return renderTestCanvasList()
     }
 
+    if (testCanvasSection === "full-flow" && currentSuite.config?.targetType === "online-bot") {
+      return (
+        <>
+          <CanvasBackButton onClick={() => setTestCanvasView("list")}>Back to List</CanvasBackButton>
+          <FullFlowDetail
+            key={currentSuite.id}
+            suite={currentSuite}
+            cases={currentTestCases}
+            latestRun={currentTestRun}
+            autoOpenAddCase={pendingAddCaseSuiteId === currentSuite.id}
+            onChange={refreshTestSuites}
+            onCases={setCurrentTestCases}
+          />
+        </>
+      )
+    }
     return (
       <>
         <CanvasBackButton onClick={() => setTestCanvasView("list")}>返回列表</CanvasBackButton>
@@ -1957,6 +2070,8 @@ export default function MainPage() {
   function handleModuleChildSelect(moduleId: string, childId: string) {
     if (moduleId === "test") {
       setActiveModuleId("test")
+      setTestSuiteQuery("")
+      setPendingAddCaseSuiteId(null)
       setTestCanvasSection(childId as TestCanvasSection)
       setTestCanvasView("list")
       setCurrentTestSuiteId(null)
@@ -2102,7 +2217,27 @@ export default function MainPage() {
         }}
       />
 
-      {testSuiteConfigDrawerOpen ? (
+      {testSuiteConfigDrawerOpen && testCanvasSection === "full-flow" ? (
+        <FullFlowConfigDrawer
+          open
+          key={currentProjectId}
+          section="full-flow"
+          projectId={currentProjectId}
+          prompts={prompts.filter(item => item.projectId === currentProjectId)}
+          documents={documents.filter(item => item.projectId === currentProjectId)}
+          businessRules={businessRulesDocument ? { ...businessRulesDocument, fileName: businessRulesDocument.name } : null}
+          businessRulesLoading={false}
+          businessRulesLoadError={null}
+          customerKey={currentProject?.customerKey ?? ""}
+          onBind={async customerKey => {
+            if (!currentProjectId) throw new Error("Select a project first.")
+            const updated = await projectsApi.update(currentProjectId, { customerKey })
+            setProjects(items => items.map(item => item.id === updated.id ? updated : item))
+          }}
+          onClose={() => setTestSuiteConfigDrawerOpen(false)}
+          onSubmit={handleCreateFullFlow}
+        />
+      ) : testSuiteConfigDrawerOpen ? (
         <TestSuiteConfigDrawer
           open={testSuiteConfigDrawerOpen}
           section={testCanvasSection}

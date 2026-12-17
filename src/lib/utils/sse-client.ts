@@ -221,13 +221,13 @@ export async function* streamTestChat(request: {
  */
 export async function* streamTestRun(
   suiteId: string,
-  promptId: string,
-  options: { signal?: AbortSignal } = {}
+  promptId: string | null,
+  options: { signal?: AbortSignal; caseId?: string } = {}
 ): AsyncGenerator<TestRunEvent> {
   const res = await fetch(`/api/test-suites/${suiteId}/run`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ promptId }),
+    body: JSON.stringify({ promptId, caseId: options.caseId }),
     signal: options.signal,
   })
 

@@ -214,6 +214,13 @@ export const memoriesApi = {
 
 // Test Suites
 export const testSuitesApi = {
+  listLiveKitAgents: (projectId: string) =>
+    fetchApi<Array<{ id: string; name: string }>>('/api/livekit-agents?projectId=' + encodeURIComponent(projectId)),
+  importConversations: (projectId: string, data: { name: string; conversationIds: string[]; onlineBotAgentId?: string }) =>
+    fetchApi<{ suite: TestSuite; cases: TestCase[] }>(`/api/projects/${projectId}/test-suites/import-conversations`, {
+      method: 'POST', body: JSON.stringify(data),
+    }),
+  stopRun: (id: string) => fetchApi<null>(`/api/test-suites/${id}/run/stop`, { method: 'POST' }),
   listByProject: (projectId: string) =>
     fetchApi<TestSuite[]>(`/api/projects/${projectId}/test-suites`),
   get: (id: string) =>
@@ -271,6 +278,8 @@ export const testCasesApi = {
 
 // Test Runs
 export const testRunsApi = {
+  markCaseResult: (id: string, data: { caseId: string; passed: boolean; reason?: string }) =>
+    fetchApi<TestRun>(`/api/test-runs/${id}/review`, { method: 'POST', body: JSON.stringify(data) }),
   listBySuite: (suiteId: string) =>
     fetchApi<TestRun[]>(`/api/test-suites/${suiteId}/runs`),
   get: (id: string) =>

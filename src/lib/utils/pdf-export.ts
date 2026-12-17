@@ -53,9 +53,10 @@ export function buildCaseRowHtml(
   tc: TestCase,
   result: TestCaseResult | undefined
 ): string {
-  const passed = result?.passed
+  const pending = result?.reviewStatus === 'pending'
+  const passed = pending ? undefined : result?.passed
   const statusIcon = passed === true ? "✅" : passed === false ? "❌" : "—"
-  const scoreText = result ? `${result.score}分` : "—"
+  const scoreText = pending ? "待复核" : result ? `${result.score}分` : "—"
   const scoreColor = result ? buildScoreColor(result.score) : "#6b7280"
 
   return `

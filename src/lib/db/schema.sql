@@ -322,6 +322,7 @@ CREATE TABLE IF NOT EXISTS test_cases (
   expected_output_diagnostics TEXT,
   expected_intent TEXT,
   generation_metadata_json TEXT,
+  metadata_json TEXT,
   sort_order INTEGER NOT NULL DEFAULT 0
 );
 

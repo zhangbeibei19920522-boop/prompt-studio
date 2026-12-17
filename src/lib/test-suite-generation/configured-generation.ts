@@ -28,7 +28,7 @@ export function isValidStructure(value: unknown): value is TestGenerationStructu
 }
 
 export function isValidTargetType(value: unknown): value is TestGenerationTargetType {
-  return value === 'prompt' || value === 'index-version'
+  return value === 'prompt' || value === 'index-version' || value === 'online-bot'
 }
 
 export function isValidConversationMode(value: unknown): value is TestConversationMode {
@@ -365,7 +365,9 @@ export function buildGenerationContent(
   const parts = [
     `测试集名称：${body.suiteName.trim()}。`,
     `测试集语言：${body.suiteLanguage === 'en' ? '英文' : '中文'}。`,
-    body.section === 'full-flow'
+    body.targetType === 'online-bot'
+      ? '请根据已选择的资料生成在线机器人全流程测试集，逐轮给出用户输入和预期回答。'
+      : body.section === 'full-flow'
       ? body.structure === 'multi'
         ? '请生成一套多 Prompt 全流程测试集。'
         : `请为「${promptTitle}」生成一套单 Prompt 全流程测试集。`
