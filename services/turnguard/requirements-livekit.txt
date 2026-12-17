@@ -1,0 +1,4 @@
+-r requirements.txt
+livekit==1.1.14
+livekit-agents==1.6.8
+httpx==0.28.1

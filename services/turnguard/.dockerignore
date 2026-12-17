@@ -1,0 +1,12 @@
+*
+!requirements.txt
+!provision.py
+!upstream.lock.json
+!upstream.tar.gz
+!turnguard_load_test.py
+!prompt_turnguard/
+prompt_turnguard/*
+!prompt_turnguard/turnguard.py
+!prompt_turnguard/turnguard_worker.py
+!prompt_turnguard/turnguard_pool.py
+!prompt_turnguard/turnguard_service.py

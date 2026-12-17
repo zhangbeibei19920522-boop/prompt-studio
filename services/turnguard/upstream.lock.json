@@ -1,0 +1,9 @@
+{
+  "repository": "https://github.com/Cicada-Speech/prompt_qa_studio.git",
+  "commit": "11b3a634d858ea3e4ae5453600b7463a9e5f793c",
+  "archive_sha256": "09052e061dafaba067aa94a8f863b9289c796d63a3e5aebea7065271bb41f029",
+  "paths": [
+    "experiments/turnguard/src",
+    "experiments/turnguard/configs"
+  ]
+}
