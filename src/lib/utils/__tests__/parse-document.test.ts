@@ -57,6 +57,22 @@ describe('parseDocumentBuffer', () => {
     expect(result).toContain('No picture |  | Use Google TV picture settings')
   })
 
+  it('escapes workbook cell newlines and pipes so rows stay parseable', async () => {
+    const workbook = XLSX.utils.book_new()
+    const worksheet = XLSX.utils.aoa_to_sheet([
+      ['Question', 'Alternative Saying', 'default', '65M550KU'],
+      ['How to use Alexa?', 'Set up Alexa\nConnect TV to Alexa', 'Default A|B answer', 'Model answer'],
+    ])
+    XLSX.utils.book_append_sheet(workbook, worksheet, 'FAQ')
+
+    const buffer = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }) as Buffer
+    const result = await parseDocumentBuffer(buffer, 'xlsx')
+
+    expect(result.split('\n')).toHaveLength(3)
+    expect(result).toContain('Set up Alexa\\nConnect TV to Alexa')
+    expect(result).toContain('Default A\\|B answer')
+  })
+
   it('keeps plain text documents unchanged', async () => {
     const result = await parseDocumentBuffer(Buffer.from('plain text body'), 'txt')
 

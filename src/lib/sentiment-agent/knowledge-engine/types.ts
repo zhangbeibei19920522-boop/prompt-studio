@@ -2,8 +2,11 @@ export interface KnowledgeAsset {
   knowledgeId: string
   sourceDoc?: string
   sourceSection?: string
+  sourcePage?: number
   category?: string
   title: string
+  aliases: string[]
+  searchTerms: string[]
   summary?: string
   ruleText?: string
   doActions: string[]
@@ -13,15 +16,18 @@ export interface KnowledgeAsset {
   scenarioTags: string[]
   applicableScope: string[]
   version?: string
+  confidence?: string
   sourceFile: string
   body: string
 }
 
 export interface KnowledgeHit extends KnowledgeAsset {
-  provider: "wiki_grep"
+  provider: "wiki_grep" | "rule_card_jsonl"
   matchedTerms: string[]
   snippet: string
   relevanceScore: number
+  ruleCard?: RuleCard
+  ruleRetrieval?: RuleCardRetrievalResult
 }
 
 export interface EvidenceSnippet {
@@ -35,6 +41,64 @@ export interface EvidenceSnippet {
   riskTags: string[]
   causeTags: string[]
   scenarioTags: string[]
+}
+
+export type RuleSeverity = "low" | "medium" | "high"
+
+export interface RuleCard {
+  ruleId: string
+  title: string
+  businessArea: string
+  whenApplies: string[]
+  compliantBehavior: string[]
+  violationBehavior: string[]
+  evidenceSearchHints: string[]
+  severity: RuleSeverity
+  sourceKnowledgeId: string
+  sourceFile?: string
+  sourceSection?: string
+  sourcePage?: number
+}
+
+export interface RuleCardRetrievalResult {
+  ruleId: string
+  title: string
+  businessArea: string
+  score: number
+  matchLane: "exact" | "bm25" | "semantic" | "hybrid" | "llm_rerank"
+  matchedTerms: string[]
+  reason: string
+}
+
+export interface ConversationTurn {
+  conversationId: string
+  turnIndex: number
+  speaker: "customer" | "agent" | "system" | "unknown"
+  textMasked: string
+  timestamp?: string
+}
+
+export interface CandidateConversationWindow {
+  windowId: string
+  conversationId: string
+  matchedRuleId: string
+  anchorTurnIndex: number
+  startTurnIndex: number
+  endTurnIndex: number
+  matchedTerms: string[]
+  score: number
+  turns: ConversationTurn[]
+}
+
+export interface RuleCheckResult {
+  ruleId: string
+  conversationId: string
+  status: "violation" | "compliant" | "not_applicable" | "insufficient_evidence"
+  evidenceRefs: string[]
+  matchedBehaviors: string[]
+  missingBehaviors: string[]
+  reason: string
+  confidence: number
 }
 
 export interface KnowledgeEvidenceLink {

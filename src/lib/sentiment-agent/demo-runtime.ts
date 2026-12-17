@@ -1,4 +1,4 @@
-import type { AiProvider, ChatMessage, ChatOptions } from "@/types/ai"
+import type { AiProvider, ChatMessage } from "@/types/ai"
 import { runSentimentRuntime } from "@/lib/sentiment-agent/runtime"
 import type { SentimentRuntimeResult } from "@/lib/sentiment-agent/runtime"
 import { createDemoSentimentToolProviders, createSentimentToolLayer } from "./tool-layer"
@@ -10,7 +10,7 @@ interface RunSentimentDemoAgentInput {
 }
 
 function createDemoProvider(): AiProvider {
-  async function chat(messages: ChatMessage[], _options?: ChatOptions): Promise<string> {
+  async function chat(messages: ChatMessage[]): Promise<string> {
     const hasToolResults = messages.some((message) => message.content.includes("Tool result from"))
     if (!hasToolResults) {
       return JSON.stringify({
@@ -99,6 +99,7 @@ export async function runSentimentDemoAgent(
     threadContext: input.projectName ? `Current project: ${input.projectName}` : undefined,
     provider: createDemoProvider(),
     tools: createSentimentToolLayer(demoProviders),
+    dataNow: "2026-05-27T08:00:00+08:00",
     now: "2026-05-27T08:00:00+08:00",
     maxIterations: 4,
     maxToolCalls: 8,

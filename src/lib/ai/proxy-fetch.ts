@@ -1,6 +1,6 @@
 /**
  * Proxy-aware fetch for server-side AI API calls.
- * Reads HTTP_PROXY / HTTPS_PROXY / ALL_PROXY from environment.
+ * Reads AI_PROXY_URL / HTTP_PROXY / HTTPS_PROXY / ALL_PROXY from environment.
  * Falls back to global fetch when no proxy is configured.
  */
 
@@ -9,6 +9,8 @@ let _proxyUrl: string | null = null
 
 function getProxyUrl(): string | null {
   return (
+    process.env.AI_PROXY_URL ||
+    process.env.ai_proxy_url ||
     process.env.HTTPS_PROXY ||
     process.env.HTTP_PROXY ||
     process.env.https_proxy ||

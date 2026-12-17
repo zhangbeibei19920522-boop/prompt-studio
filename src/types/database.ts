@@ -8,6 +8,7 @@ export interface GlobalSettings {
   businessDescription: string
   businessGoal: string
   businessBackground: string
+  customerMappings: CustomerMapping[]
 }
 
 // 项目
@@ -18,6 +19,7 @@ export interface Project {
   businessDescription: string
   businessGoal: string
   businessBackground: string
+  customerKey: string
   createdAt: string
   updatedAt: string
 }
@@ -93,6 +95,23 @@ export interface KnowledgeScopeMappingRecord {
   updatedAt?: string
 }
 
+export interface CustomerMapping {
+  id: string
+  customerKey: string
+  name: string
+  sourceFileName: string
+  sourceFileHash: string
+  keyField: string
+  scopeFields: string[]
+  rowCount: number
+  diagnostics: Array<Record<string, unknown>>
+  records: KnowledgeScopeMappingRecord[]
+  createdAt: string
+  updatedAt: string
+}
+
+export type CustomerMappingSummary = Omit<CustomerMapping, 'records'>
+
 export interface KnowledgeScopeMapping {
   id: string
   projectId: string
@@ -133,6 +152,15 @@ export interface KnowledgeTaskInput {
   mappingRecords?: KnowledgeScopeMappingRecord[]
   manualDrafts: KnowledgeManualDraftInput[]
   repairQuestions: KnowledgeRepairQuestionInput[]
+  riskReviewDecisions?: KnowledgeRiskReviewDecision[]
+}
+
+export interface KnowledgeRiskReviewDecision {
+  itemId: string
+  itemType: 'conflict' | 'delete' | 'supplement'
+  result: string
+  content?: string
+  resolvedAt: string
 }
 
 export interface KnowledgeStageCount {
@@ -174,6 +202,7 @@ export interface KnowledgeArtifactManifest {
   highRiskRecords: Array<Record<string, unknown>>
   documentDiagnostics?: Array<Record<string, unknown>>
   scopeDiagnostics?: Array<Record<string, unknown>>
+  stageArtifactCounts?: Record<string, number>
   stageArtifacts: Record<string, Array<Record<string, unknown>>>
   snapshotHash: string
   retrievalContract?: KnowledgeRetrievalContract
@@ -264,6 +293,14 @@ export interface KnowledgeParent {
   updatedAt: string
 }
 
+export interface KnowledgeParentPage {
+  items: KnowledgeParent[]
+  total: number
+  page: number
+  pageSize: number
+  query: string
+}
+
 export interface KnowledgeChunk {
   id: string
   knowledgeVersionId: string
@@ -300,6 +337,7 @@ export interface KnowledgeVersion {
   updatedAt: string
   publishedAt: string | null
   manifest?: KnowledgeArtifactManifest | null
+  reviewParents?: KnowledgeParent[]
   parents?: KnowledgeParent[]
   chunks?: KnowledgeChunk[]
 }

@@ -145,30 +145,6 @@ export const historyVersionRows = [
   },
 ]
 
-export const versionPushRecords = [
-  {
-    action: "Push Prod",
-    knowledgeVersionId: "kv-2024-04-18",
-    targetEnvironment: "PROD",
-    operator: "张敏",
-    operatedAt: "2026-04-18 19:42",
-  },
-  {
-    action: "Push STG",
-    knowledgeVersionId: "kv-2024-04-20-rc1",
-    targetEnvironment: "STG",
-    operator: "张敏",
-    operatedAt: "今天 14:10",
-  },
-  {
-    action: "回滚",
-    knowledgeVersionId: "kv-2024-04-12",
-    targetEnvironment: "PROD",
-    operator: "李思",
-    operatedAt: "2026-04-12 16:30",
-  },
-]
-
 export const taskRecordRows = [
   {
     name: "Q4 第 2 轮内容维护",
@@ -202,8 +178,7 @@ export const pipelineStages = [
   "解析与清洗",
   "风险与冲突确认",
   "清洗结果确认",
-  "发布到 STG",
-  "发布到 PROD",
+  "生成索引",
 ]
 
 export const cleanedDrafts = [
@@ -291,27 +266,27 @@ export function stateCopy(detailState: DetailState): {
       }
     case "review":
       return {
-        status: "待发布 STG",
-        nextAction: "发布到 STG",
+        status: "待生成索引",
+        nextAction: "生成索引",
         pendingCount: 0,
         indexReady: false,
-        description: "风险已处理，当前候选知识版本可直接发布到 STG 进行验证。",
+        description: "风险已处理，当前候选知识版本可生成索引。",
       }
     case "indexed":
       return {
-        status: "STG 测试通过",
-        nextAction: "发布到 PROD",
+        status: "索引已生成",
+        nextAction: "查看索引版本",
         pendingCount: 0,
         indexReady: true,
-        description: "已发布到 STG，可继续验证后发布到 PROD。",
+        description: "索引已生成，可查看 Parent / Chunks。",
       }
     case "ready":
       return {
-        status: "已发布 PROD",
-        nextAction: "当前为 PROD 版本",
+        status: "已完成",
+        nextAction: "查看索引版本",
         pendingCount: 0,
         indexReady: true,
-        description: "已发布到 PROD，当前线上版本已更新。",
+        description: "清洗和索引生成已完成。",
       }
   }
 }
@@ -321,7 +296,7 @@ export function pipelineState(index: number, detailState: DetailState): "done" |
     risk: 3,
     review: 4,
     indexed: 5,
-    ready: 6,
+    ready: 5,
   }
   const activeIndex = activeIndexByState[detailState]
   if (index < activeIndex) return "done"

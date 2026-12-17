@@ -4,14 +4,16 @@ import {
   CircleAlert,
   ShieldAlert,
 } from "lucide-react"
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
+import { knowledgeApi } from "@/lib/utils/api-client"
 import { cn } from "@/lib/utils"
-import type { KnowledgeBuildTask, KnowledgeIndexVersion, KnowledgeVersion } from "@/types/database"
+import type { CompleteKnowledgeRiskReviewRequest, KnowledgeRiskReviewDecisionInput } from "@/types/api"
+import type { KnowledgeBuildTask, KnowledgeChunk, KnowledgeIndexVersion, KnowledgeParent, KnowledgeParentPage, KnowledgeVersion } from "@/types/database"
 import { MetricCard } from "./metric-card"
 import {
   cleanedDrafts,
@@ -31,6 +33,20 @@ interface GeneratedIndexVersion {
 }
 
 type VersionDetailsMap = Record<string, KnowledgeVersion>
+
+const KNOWLEDGE_PARENT_PAGE_SIZE = 50
+
+const HIGH_RISK_KEYWORDS = [
+  "refund",
+  "reimbursement",
+  "chargeback",
+  "contract",
+  "compliance",
+  "legal",
+  "medical",
+  "gift card",
+  "destroy",
+]
 
 function formatAuditStatus(version?: KnowledgeVersion | null) {
   if (!version) return "待确认"
@@ -62,6 +78,9 @@ function findMetadataValue(metadata: Record<string, unknown> | undefined, keys: 
 function humanizeReason(reason: string | undefined, fallback: string) {
   if (!reason) return fallback
   if (reason.includes("Conflicting answers were detected")) return "同一问题检测到不同答案，需要人工确认最终口径。"
+  if (reason.includes("Matched high-risk keywords:")) {
+    return `命中高风险关键词：${reason.replace(/^.*Matched high-risk keywords:\s*/i, "").split(",").map((item) => item.trim()).filter(Boolean).join("、")}`
+  }
   if (reason.includes("Matched generic high-risk policy keywords")) return "命中高风险规则，需要人工确认是否保留。"
   if (reason.includes("Repair requests remain pending")) return "修复请求暂未形成可发布答案，需要继续确认。"
   if (reason.includes("Missing answer content")) return "抽取后缺少可用答案内容，需要补充或确认。"
@@ -72,10 +91,17 @@ function buildListKey(prefix: string, value: string, index: number) {
   return `${prefix}-${index}-${value}`
 }
 
+function expandButtonSymbolTokens(value: string) {
+  return value
+    .replace(/\b(channel|volume|ch|vol)\s*[+＋]\s*(?=(?:panel\s+)?(?:button|key)\b)/gi, "$1 plus ")
+    .replace(/\b(channel|volume|ch|vol)\s*[-−–—]\s*(?=(?:panel\s+)?(?:button|key)\b)/gi, "$1 minus ")
+}
+
 function normalizeQuestion(value: string | undefined) {
-  return (value ?? "")
+  return expandButtonSymbolTokens(value ?? "")
     .toLowerCase()
     .replace(/^\d+[\.\)]\s*/, "")
+    .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()
 }
@@ -84,15 +110,132 @@ function findMatchingParent(version: KnowledgeVersion | null | undefined, questi
   const normalizedQuestion = normalizeQuestion(question)
   if (!normalizedQuestion) return null
 
+  const parents = [...(version?.parents ?? []), ...(version?.reviewParents ?? [])]
+
   return (
-    version?.parents?.find((parent) => {
+    parents.find((parent) => {
       if (normalizeQuestion(parent.question) === normalizedQuestion) return true
       return parent.questionAliases.some((alias) => normalizeQuestion(alias) === normalizedQuestion)
     }) ?? null
   )
 }
 
-function resolveReferenceVersion(
+function artifactQuestion(artifact: Record<string, unknown> | null | undefined) {
+  return toStringValue(artifact?.canonicalQuestion) || toStringValue(artifact?.question)
+}
+
+function artifactAnswer(artifact: Record<string, unknown> | null | undefined) {
+  return toStringValue(artifact?.answer) || toStringValue(artifact?.answerPreview)
+}
+
+function artifactSource(artifact: Record<string, unknown> | null | undefined, fallback = "本次文档库") {
+  const sourceFiles = Array.isArray(artifact?.sourceFiles) ? artifact.sourceFiles : []
+  return toStringValue(artifact?.sourceDocumentName) || sourceFiles.filter(Boolean).join("、") || fallback
+}
+
+function artifactMetadata(artifact: Record<string, unknown> | null | undefined) {
+  return artifact?.metadata && typeof artifact.metadata === "object" && !Array.isArray(artifact.metadata)
+    ? (artifact.metadata as Record<string, unknown>)
+    : {}
+}
+
+function sourceLocationLabel(metadata: Record<string, unknown> | null | undefined) {
+  if (!metadata) return ""
+  const sheetName = toStringValue(findMetadataValue(metadata, ["sheetName", "sheet_name"]))
+  const rowIndex = toStringValue(findMetadataValue(metadata, ["rowIndex", "row_index"]))
+  const answerColumn = toStringValue(
+    findMetadataValue(metadata, ["answerColumn", "answer_column", "variantLabel", "variant_label"]),
+  )
+  const answerColumnIndex = toStringValue(findMetadataValue(metadata, ["answerColumnIndex", "answer_column_index"]))
+  const parts = []
+  if (sheetName) parts.push(`Sheet: ${sheetName}`)
+  if (rowIndex) parts.push(`行 ${rowIndex}`)
+  if (answerColumn && answerColumnIndex) {
+    parts.push(`列 ${answerColumn}（第 ${answerColumnIndex} 列）`)
+  } else if (answerColumn) {
+    parts.push(`列 ${answerColumn}`)
+  } else if (answerColumnIndex) {
+    parts.push(`第 ${answerColumnIndex} 列`)
+  }
+  return parts.join(" · ")
+}
+
+function sourceWithLocation(source: string, metadata: Record<string, unknown> | null | undefined) {
+  const location = sourceLocationLabel(metadata)
+  return location ? `${source} · ${location}` : source
+}
+
+function artifactSourceWithLocation(artifact: Record<string, unknown> | null | undefined, fallback = "本次文档库") {
+  return sourceWithLocation(artifactSource(artifact, fallback), artifactMetadata(artifact))
+}
+
+function pairedDefaultScopeConflictAnswer(artifact: Record<string, unknown> | null | undefined) {
+  const metadata = artifactMetadata(artifact)
+  if (toStringValue(metadata.answerSource) !== "default_scope_conflict") return ""
+  return toStringValue(metadata.conflictingAnswer) || toStringValue(metadata.conflictingAnswerPreview)
+}
+
+function pairedDefaultScopeConflictSourceWithLocation(
+  artifact: Record<string, unknown> | null | undefined,
+  fallback = "本次文档库",
+) {
+  const metadata = artifactMetadata(artifact)
+  const conflictingAnswerColumn = findMetadataValue(metadata, ["conflictingAnswerColumn", "conflicting_answer_column"])
+  const conflictingAnswerColumnIndex = findMetadataValue(metadata, [
+    "conflictingAnswerColumnIndex",
+    "conflicting_answer_column_index",
+  ])
+  return sourceWithLocation(artifactSource(artifact, fallback), {
+    ...metadata,
+    variantLabel: conflictingAnswerColumn || metadata.variantLabel,
+    answerColumn: conflictingAnswerColumn || metadata.answerColumn,
+    answerColumnIndex: conflictingAnswerColumnIndex || metadata.answerColumnIndex,
+  })
+}
+
+function parentSourceWithLocation(
+  parent: NonNullable<KnowledgeVersion["parents"]>[number] | null | undefined,
+  fallback = "本次文档库",
+) {
+  const source = parent?.sourceFiles.filter(Boolean).join("、") || fallback
+  return sourceWithLocation(source, parent?.metadata)
+}
+
+function artifactScopeSignature(artifact: Record<string, unknown> | null | undefined) {
+  const metadata = artifactMetadata(artifact)
+  return toStringValue(metadata.scopeSignature) || toStringValue(metadata.scope_signature)
+}
+
+function isSameConflictTarget(left: Record<string, unknown> | null | undefined, right: Record<string, unknown> | null | undefined) {
+  const leftQuestion = normalizeQuestion(artifactQuestion(left))
+  const rightQuestion = normalizeQuestion(artifactQuestion(right))
+  if (!leftQuestion || leftQuestion !== rightQuestion) return false
+
+  const leftScope = normalizeQuestion(artifactScopeSignature(left))
+  const rightScope = normalizeQuestion(artifactScopeSignature(right))
+  return !leftScope || !rightScope || leftScope === rightScope
+}
+
+function findSameRunConflictArtifact(version: KnowledgeVersion, blockedArtifact: Record<string, unknown>) {
+  const incomingAnswer = normalizeQuestion(artifactAnswer(blockedArtifact))
+  const candidateGroups = [
+    version.manifest?.stageArtifacts.conflictRecords ?? [],
+    version.manifest?.stageArtifacts.mergedRecords ?? [],
+    version.manifest?.stageArtifacts.gatedRecords ?? [],
+    version.manifest?.stageArtifacts.promotedRecords ?? [],
+  ]
+
+  return candidateGroups
+    .flat()
+    .find((candidate) => {
+      if (toStringValue(candidate.id) === toStringValue(blockedArtifact.id)) return false
+      if (!isSameConflictTarget(candidate, blockedArtifact)) return false
+      const candidateAnswer = normalizeQuestion(artifactAnswer(candidate))
+      return candidateAnswer && candidateAnswer !== incomingAnswer
+    })
+}
+
+export function resolveReferenceVersion(
   task: KnowledgeBuildTask | null | undefined,
   currentVersion: KnowledgeVersion | null | undefined,
   versions: KnowledgeVersion[],
@@ -100,6 +243,10 @@ function resolveReferenceVersion(
 ) {
   if (task?.baseVersionId) {
     return versionDetails[task.baseVersionId] ?? versions.find((item) => item.id === task.baseVersionId) ?? null
+  }
+
+  if (task) {
+    return null
   }
 
   if (!currentVersion) {
@@ -126,6 +273,7 @@ function buildRuntimeCopy(
   detailState: DetailState,
   task?: KnowledgeBuildTask | null,
   version?: KnowledgeVersion | null,
+  runtimePendingCount?: number,
 ) {
   const fallback = stateCopy(detailState)
   if (!task && !version) return fallback
@@ -144,32 +292,95 @@ function buildRuntimeCopy(
     }
   }
 
-  const pendingCount =
+  const rawPendingCount =
     (version?.stageSummary.highRiskCount ?? 0) +
     (version?.stageSummary.blockedCount ?? 0) +
     (version?.stageSummary.pendingCount ?? 0)
-  const indexReady = version?.status === "stg" || version?.status === "prod"
+  const reviewedItemCount = new Set((task?.input.riskReviewDecisions ?? []).map((decision) => `${decision.itemType}:${decision.itemId}`)).size
+  const pendingCount =
+    task?.currentStep === "result_review"
+      ? 0
+      : runtimePendingCount !== undefined
+        ? runtimePendingCount
+        : Math.max(0, rawPendingCount - reviewedItemCount)
+  const indexReady = detailState === "indexed" || detailState === "ready" || version?.status === "stg" || version?.status === "prod"
 
   return {
     status:
       detailState === "risk"
         ? "待人工确认"
         : detailState === "review"
-          ? "待发布 STG"
+          ? "待生成索引"
           : detailState === "indexed"
-            ? "STG 测试通过"
-            : "已发布 PROD",
+            ? "索引已生成"
+            : "已完成",
     nextAction:
       detailState === "risk"
         ? "处理风险与冲突"
         : detailState === "indexed"
-          ? "发布到 PROD"
+          ? "查看索引版本"
           : detailState === "ready"
-            ? "当前为 PROD 版本"
-            : "发布到 STG",
+            ? "查看索引版本"
+            : "生成索引",
     pendingCount,
     indexReady,
     description: fallback.description,
+  }
+}
+
+interface RiskReviewUiState {
+  resolvedResults: Record<string, string>
+  supplementResults: Record<string, string>
+  editableContents: Record<string, string>
+}
+
+function buildPersistedRiskReviewState(task?: KnowledgeBuildTask | null): RiskReviewUiState {
+  const resolvedResults: Record<string, string> = {}
+  const supplementResults: Record<string, string> = {}
+  const editableContents: Record<string, string> = {}
+
+  for (const decision of task?.input.riskReviewDecisions ?? []) {
+    if (decision.itemType === "supplement") {
+      supplementResults[decision.itemId] = decision.result
+    } else {
+      resolvedResults[decision.itemId] = decision.result
+    }
+    if (decision.content) {
+      editableContents[decision.itemId] = decision.content
+    }
+  }
+
+  return { resolvedResults, supplementResults, editableContents }
+}
+
+export function mergePersistedRiskReviewState({
+  previousTaskId,
+  currentTaskId,
+  current,
+  persisted,
+}: {
+  previousTaskId?: string | null
+  currentTaskId?: string | null
+  current: RiskReviewUiState
+  persisted: RiskReviewUiState
+}): RiskReviewUiState {
+  if (previousTaskId !== currentTaskId) {
+    return persisted
+  }
+
+  return {
+    resolvedResults: {
+      ...persisted.resolvedResults,
+      ...current.resolvedResults,
+    },
+    supplementResults: {
+      ...persisted.supplementResults,
+      ...current.supplementResults,
+    },
+    editableContents: {
+      ...persisted.editableContents,
+      ...current.editableContents,
+    },
   }
 }
 
@@ -188,6 +399,9 @@ export function DetailView({
   onTabChange,
   onBack,
   onSetState,
+  onGenerateIndex,
+  onSaveRiskReview,
+  isGeneratingIndex = false,
   onLoadVersionDetail,
 }: {
   customer: CustomerState
@@ -204,10 +418,32 @@ export function DetailView({
   onTabChange: (tab: DetailTab) => void
   onBack: () => void
   onSetState: (state: DetailState) => void
+  onGenerateIndex?: (knowledgeVersionId: string) => Promise<void> | void
+  onSaveRiskReview?: (taskId: string, request: CompleteKnowledgeRiskReviewRequest) => Promise<void> | void
+  isGeneratingIndex?: boolean
   onLoadVersionDetail?: (knowledgeVersionId: string) => Promise<void> | void
 }) {
+  const [isSavingRiskReview, setIsSavingRiskReview] = useState(false)
   const hasRuntimeData = Boolean(task || version)
-  const copy = useMemo(() => buildRuntimeCopy(detailState, task, version), [detailState, task, version])
+  const headerReferenceVersion = useMemo(
+    () => resolveReferenceVersion(task, version, versions, versionDetails),
+    [task, version, versions, versionDetails],
+  )
+  const headerRiskProgress = useMemo(() => {
+    if (detailState !== "risk" || !version?.manifest) return null
+    const persistedReviewState = buildPersistedRiskReviewState(task)
+    return buildRuntimeRiskProgress({
+      conflictItems: buildRuntimeConflictItems(version, headerReferenceVersion),
+      deleteItems: buildRuntimeDeleteItems(version),
+      supplementItems: buildRuntimeSupplementItems(version),
+      resolvedResults: persistedReviewState.resolvedResults,
+      supplementResults: persistedReviewState.supplementResults,
+    })
+  }, [detailState, headerReferenceVersion, task, version])
+  const copy = useMemo(
+    () => buildRuntimeCopy(detailState, task, version, headerRiskProgress?.pendingCount),
+    [detailState, headerRiskProgress?.pendingCount, task, version],
+  )
   const detailTitle =
     detailMode === "prod"
       ? "当前 PROD 版本"
@@ -230,13 +466,25 @@ export function DetailView({
     task?.status === "running" ||
     ((task?.currentStep === "queued" || task?.currentStep === "building_artifacts") && !task?.completedAt)
 
-  function resolveRisks(message = "本轮风险已处理，可继续确认问答对草稿") {
+  async function resolveRisks(message = "本轮风险已处理，可继续确认问答对草稿", decisions: KnowledgeRiskReviewDecisionInput[] = []) {
+    if (task?.id && decisions.length > 0) {
+      setIsSavingRiskReview(true)
+      setDetailNotice("正在保存风险处理结果...")
+      try {
+        await onSaveRiskReview?.(task.id, { decisions, complete: true })
+      } catch (error) {
+        setDetailNotice(error instanceof Error ? error.message : "保存风险处理结果失败")
+        return
+      } finally {
+        setIsSavingRiskReview(false)
+      }
+    }
     setDetailNotice(message)
     onSetState("review")
     onTabChange("cleaned")
   }
 
-  function createPublishedIndexVersion() {
+  function createGeneratedIndexVersion() {
     const nextSequence = generatedIndexVersions.length + 3
     const nextIndexVersion: GeneratedIndexVersion = {
       indexVersionName: `Q4 政策批量更新索引 v${nextSequence}`,
@@ -247,22 +495,20 @@ export function DetailView({
     setGeneratedIndexVersions((current) => [nextIndexVersion, ...current])
   }
 
-  function publishToStg() {
-    createPublishedIndexVersion()
-    setDetailNotice("已发布到 STG，可继续验证后发布到 PROD")
+  async function generateIndex() {
+    try {
+      if (version?.id) {
+        await onGenerateIndex?.(version.id)
+      } else {
+        createGeneratedIndexVersion()
+      }
+    } catch (error) {
+      setDetailNotice(error instanceof Error ? error.message : "生成索引失败")
+      return
+    }
+    setDetailNotice("索引已生成，可在索引版本查看 Parent / Chunks")
     onSetState("indexed")
-    onTabChange("rounds")
-  }
-
-  function publishToProd() {
-    setDetailNotice("已发布到 PROD，当前线上版本已更新")
-    onSetState("ready")
-    onTabChange("rounds")
-  }
-
-  function rollbackVersion() {
-    setDetailNotice(detailMode === "stg" ? "已回滚到上一 STG 稳定版本" : "已回滚到上一 PROD 稳定版本")
-    onTabChange("rounds")
+    onTabChange("recall")
   }
 
   return (
@@ -290,25 +536,13 @@ export function DetailView({
           </div>
           {!isTaskExecuting && detailState === "risk" ? (
             <Button
+              disabled={isSavingRiskReview || copy.pendingCount > 0}
               onClick={() => {
                 resolveRisks()
               }}
             >
-              {copy.nextAction}
+              {isSavingRiskReview ? "正在保存..." : copy.nextAction}
               <ChevronRight className="size-4" />
-            </Button>
-          ) : detailState === "indexed" ? (
-            <Button
-              onClick={() => {
-                publishToProd()
-              }}
-            >
-              {copy.nextAction}
-              <ChevronRight className="size-4" />
-            </Button>
-          ) : detailMode === "prod" || detailMode === "stg" ? (
-            <Button variant="outline" onClick={rollbackVersion}>
-              回滚版本
             </Button>
           ) : null}
         </div>
@@ -329,9 +563,9 @@ export function DetailView({
             size="mini"
           />
           <MetricCard
-            label="发布状态"
-            value={detailState === "ready" ? "已到 PROD" : detailState === "indexed" ? "已到 STG" : "候选版本"}
-            helper={detailState === "ready" ? "当前线上版本" : detailState === "indexed" ? "等待发布到 PROD" : "待发布到 STG"}
+            label="索引状态"
+            value={copy.indexReady ? "索引已生成" : "待生成索引"}
+            helper={copy.indexReady ? "可在索引版本查看 Parent / Chunks" : "清洗确认完成后生成索引"}
             tone={detailState === "ready" ? "green" : detailState === "indexed" ? "blue" : "amber"}
             size="mini"
           />
@@ -398,7 +632,12 @@ export function DetailView({
               versions={versions}
               versionDetails={versionDetails}
               onLoadVersionDetail={onLoadVersionDetail}
-              onResolve={resolveRisks}
+              isSavingRiskReview={isSavingRiskReview}
+              onSaveRiskReview={async (request) => {
+                if (!task?.id) return
+                await onSaveRiskReview?.(task.id, request)
+              }}
+              onResolve={(message, decisions) => void resolveRisks(message, decisions)}
             />
           ) : (
             <RiskView detailState={detailState} onResolve={resolveRisks} />
@@ -410,10 +649,11 @@ export function DetailView({
               key={version?.id ?? "runtime-cleaned"}
               detailState={detailState}
               version={version}
-              onPublishToStg={publishToStg}
+              isGeneratingIndex={isGeneratingIndex}
+              onGenerateIndex={() => void generateIndex()}
             />
           ) : (
-            <CleanedView detailState={detailState} onPublishToStg={publishToStg} />
+            <CleanedView detailState={detailState} onGenerateIndex={() => void generateIndex()} />
           )}
         </TabsContent>
         <TabsContent value="rounds" className="mt-4">
@@ -482,44 +722,62 @@ function PipelineView({ detailState }: { detailState: DetailState }) {
   )
 }
 
-function buildRuntimeConflictItems(
+export function buildRuntimeConflictItems(
   version?: KnowledgeVersion | null,
   referenceVersion?: KnowledgeVersion | null,
 ): ConflictRiskItem[] {
   if (!version?.manifest) return []
   const conflictArtifacts = version.manifest.stageArtifacts.conflictRecords ?? []
-  const comparisonVersion = referenceVersion ?? version
+  const hasReferenceVersion = Boolean(referenceVersion)
   const items = new Map<string, ConflictRiskItem>()
 
   version.manifest.blockedRecords.forEach((record) => {
-    const artifact = conflictArtifacts.find((item) => item.id === record.id) ?? {}
+    const artifact = conflictArtifacts.find((item) => item.id === record.id) ?? record
     const sourceFiles = Array.isArray(record.sourceFiles) ? record.sourceFiles : []
     const currentQuestion = toStringValue(record.question) || toStringValue(artifact.question)
-    const matchedParent = findMatchingParent(comparisonVersion, currentQuestion)
+    const matchedParent = hasReferenceVersion ? findMatchingParent(referenceVersion, currentQuestion) : null
     const currentSourceFiles = matchedParent?.sourceFiles ?? []
-    const siblingArtifact =
-      conflictArtifacts.find((item) => {
-        const siblingQuestion = toStringValue(item.canonicalQuestion) || toStringValue(item.question)
-        return item.id !== record.id && normalizeQuestion(siblingQuestion) === normalizeQuestion(currentQuestion)
-      }) ?? null
-    const siblingSourceFiles = Array.isArray(siblingArtifact?.sourceFiles) ? siblingArtifact.sourceFiles : []
+    const sameRunArtifact = hasReferenceVersion ? null : findSameRunConflictArtifact(version, artifact)
+    const sameRunParent = hasReferenceVersion ? null : findMatchingParent(version, currentQuestion)
+    const sameRunParentAnswer = normalizeQuestion(sameRunParent?.answer)
+    const incomingAnswer = normalizeQuestion(artifactAnswer(artifact))
+    const usableSameRunParent =
+      sameRunParent && sameRunParentAnswer && sameRunParentAnswer !== incomingAnswer ? sameRunParent : null
+    const pairedScopedAnswer = pairedDefaultScopeConflictAnswer(artifact)
     const currentText = matchedParent?.answer
       ? matchedParent.answer
-      : toStringValue(siblingArtifact?.answerPreview) ||
-        "当前没有可直接对比的已发布知识版本内容。"
-    const currentSource = matchedParent
-      ? buildVersionSourceLabel(comparisonVersion, currentSourceFiles)
-      : toStringValue(siblingArtifact?.sourceDocumentName) || siblingSourceFiles.join("、")
+      : artifactAnswer(sameRunArtifact) ||
+        usableSameRunParent?.answer ||
+        pairedScopedAnswer ||
+        (hasReferenceVersion
+          ? "当前没有可直接对比的已发布知识版本内容。"
+          : "本次文档库中没有可直接对比的另一条冲突内容。")
+    let currentSource = "本次文档库"
+    if (matchedParent) {
+      currentSource = hasReferenceVersion
+        ? sourceWithLocation(buildVersionSourceLabel(referenceVersion, currentSourceFiles), matchedParent.metadata)
+        : parentSourceWithLocation(matchedParent)
+    } else if (sameRunArtifact) {
+      currentSource = artifactSourceWithLocation(sameRunArtifact)
+    } else if (usableSameRunParent) {
+      currentSource = parentSourceWithLocation(usableSameRunParent)
+    } else if (pairedScopedAnswer) {
+      currentSource = pairedDefaultScopeConflictSourceWithLocation(artifact)
+    }
 
     const nextItem: ConflictRiskItem = {
       id: toStringValue(record.id),
       title: currentQuestion || "待确认冲突",
+      currentTitle: hasReferenceVersion ? "当前知识版本内容" : "本次文档库内容",
       currentSource,
       currentText,
-      incomingSource:
-        toStringValue(artifact.sourceDocumentName) || (sourceFiles.length > 0 ? sourceFiles.join("、") : "本次文档库"),
+      incomingTitle: "本次文档库内容",
+      incomingSource: artifactSourceWithLocation(
+        artifact,
+        sourceFiles.length > 0 ? sourceFiles.join("、") : "本次文档库",
+      ),
       incomingText:
-        toStringValue(artifact.answerPreview) ||
+        artifactAnswer(artifact) ||
         "当前仅检测到冲突，需要进一步查看来源内容后确认。",
       suggestion: humanizeReason(toStringValue(record.reason) || toStringValue(artifact.blockedReason), "存在冲突，需要人工确认。"),
       suggestionTone: "amber",
@@ -540,7 +798,52 @@ function buildRuntimeConflictItems(
   return Array.from(items.values())
 }
 
-function buildRuntimeDeleteItems(version?: KnowledgeVersion | null): DeleteRiskItem[] {
+export function buildRuntimeRiskProgress({
+  conflictItems,
+  deleteItems,
+  supplementItems,
+  resolvedResults,
+  supplementResults,
+}: {
+  conflictItems: Array<{ id: string }>
+  deleteItems: Array<{ id: string }>
+  supplementItems: Array<{ id: string }>
+  resolvedResults: Record<string, string>
+  supplementResults: Record<string, string>
+}) {
+  const unresolvedConflictCount = conflictItems.filter((item) => !resolvedResults[item.id]).length
+  const unresolvedDeleteCount = deleteItems.filter((item) => !resolvedResults[item.id]).length
+  const unresolvedSupplementCount = supplementItems.filter((item) => !supplementResults[item.id]).length
+  return {
+    unresolvedConflictCount,
+    unresolvedDeleteCount,
+    unresolvedSupplementCount,
+    pendingCount: unresolvedConflictCount + unresolvedDeleteCount + unresolvedSupplementCount,
+  }
+}
+
+function findHighRiskKeywords(value: string): string[] {
+  return HIGH_RISK_KEYWORDS.filter((keyword) => new RegExp(`\\b${keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(value))
+}
+
+function parseHighRiskKeywords(rawReason: string, evidenceText: string): string[] {
+  const match = /Matched high-risk keywords:\s*(.+)$/i.exec(rawReason)
+  if (match?.[1]) {
+    return match[1].split(",").map((item) => item.trim()).filter(Boolean)
+  }
+  return findHighRiskKeywords(evidenceText)
+}
+
+function buildDeleteSuggestion(rawReason: string, evidenceText: string) {
+  const keywords = parseHighRiskKeywords(rawReason, evidenceText)
+  if (keywords.length > 0) {
+    return `命中高风险关键词：${keywords.join("、")}。建议删除这条内容，不纳入本轮知识版本。`
+  }
+  const friendlyReason = humanizeReason(rawReason, "命中高风险规则。")
+  return `${friendlyReason} 建议删除这条内容，不纳入本轮知识版本。`
+}
+
+export function buildRuntimeDeleteItems(version?: KnowledgeVersion | null): DeleteRiskItem[] {
   if (!version?.manifest) return []
   const promotedArtifacts = version.manifest.stageArtifacts.promotedRecords ?? []
 
@@ -548,20 +851,28 @@ function buildRuntimeDeleteItems(version?: KnowledgeVersion | null): DeleteRiskI
     const artifact = promotedArtifacts.find((item) => item.id === record.id) ?? {}
     const sourceFiles = Array.isArray(record.sourceFiles) ? record.sourceFiles : []
     const originalText =
-      toStringValue(artifact.answerPreview) ||
       toStringValue(record.answer) ||
+      toStringValue(record.answerPreview) ||
+      toStringValue(artifact.answer) ||
+      toStringValue(artifact.answerPreview) ||
       "当前记录命中高风险规则，系统已暂时阻止其进入本轮知识版本。"
+    const source =
+      toStringValue(record.sourceDocumentName) ||
+      toStringValue(artifact.sourceDocumentName) || (sourceFiles.length > 0 ? sourceFiles.join("、") : "文档库来源")
+    const stage = "清洗阶段"
+    const rawReason = toStringValue(record.reason) || toStringValue(artifact.riskReason)
+    const evidenceText = [toStringValue(record.question), source, originalText].join("\n")
 
     return {
       id: toStringValue(record.id),
       title: toStringValue(record.question) || "高风险内容",
-      source:
-        toStringValue(artifact.sourceDocumentName) || (sourceFiles.length > 0 ? sourceFiles.join("、") : "文档库来源"),
+      source,
       originalText,
       keptText: originalText,
       category: "高风险内容",
-      reason: humanizeReason(toStringValue(record.reason) || toStringValue(artifact.riskReason), "命中高风险规则，需要人工确认。"),
-      stage: "清洗阶段",
+      reason: humanizeReason(rawReason, "命中高风险规则。"),
+      deleteSuggestion: buildDeleteSuggestion(rawReason, evidenceText),
+      stage,
     }
   })
 }
@@ -630,12 +941,11 @@ function buildRuntimeSupplementItems(version?: KnowledgeVersion | null): Supplem
   return Array.from(items.values())
 }
 
-function buildRuntimeDrafts(version?: KnowledgeVersion | null) {
-  if (!version?.parents) return []
-
-  return version.parents.map((parent) => {
+function buildRuntimeDraftsFromParents(parents: KnowledgeParent[]) {
+  return parents.map((parent) => {
     const metadata = parent.metadata ?? {}
     return {
+      id: parent.id,
       title: parent.question,
       body: parent.answer,
       source: parent.sourceFiles.join("、") || "当前版本",
@@ -658,6 +968,28 @@ function buildRuntimeDrafts(version?: KnowledgeVersion | null) {
   })
 }
 
+function resolveGeneratedDraftCount(version: KnowledgeVersion | null | undefined, fallbackCount: number) {
+  if (!version) return fallbackCount
+
+  return Math.max(
+    fallbackCount,
+    version.qaPairCount,
+    version.parentCount,
+    version.stageSummary.parentCount,
+    version.manifest?.stageSummary.parentCount ?? 0,
+  )
+}
+
+function buildDraftCountSummary(currentCount: number, generatedCount: number) {
+  const safeGeneratedCount = Math.max(currentCount, generatedCount)
+
+  return {
+    currentCount,
+    generatedCount: safeGeneratedCount,
+    removedCount: Math.max(0, safeGeneratedCount - currentCount),
+  }
+}
+
 function RuntimeRiskView({
   detailState,
   task,
@@ -665,6 +997,8 @@ function RuntimeRiskView({
   versions,
   versionDetails,
   onLoadVersionDetail,
+  isSavingRiskReview = false,
+  onSaveRiskReview,
   onResolve,
 }: {
   detailState: DetailState
@@ -673,17 +1007,19 @@ function RuntimeRiskView({
   versions: KnowledgeVersion[]
   versionDetails: VersionDetailsMap
   onLoadVersionDetail?: (knowledgeVersionId: string) => Promise<void> | void
-  onResolve: (message?: string) => void
+  isSavingRiskReview?: boolean
+  onSaveRiskReview?: (request: CompleteKnowledgeRiskReviewRequest) => Promise<void> | void
+  onResolve: (message?: string, decisions?: KnowledgeRiskReviewDecisionInput[]) => void
 }) {
   const locked = detailState === "ready"
   const [activeRiskTab, setActiveRiskTab] = useState<RiskTab>("summary")
-  const [resolvedResults, setResolvedResults] = useState<Record<string, string>>({})
-  const [editableContents, setEditableContents] = useState<Record<string, string>>({})
-  const [supplementResults, setSupplementResults] = useState<Record<string, string>>({})
+  const persistedReviewState = useMemo(() => buildPersistedRiskReviewState(task), [task])
+  const previousTaskIdRef = useRef<string | null>(task?.id ?? null)
+  const [reviewState, setReviewState] = useState<RiskReviewUiState>(persistedReviewState)
   const [activeSupplementEditId, setActiveSupplementEditId] = useState<string | null>(null)
   const [supplementDraft, setSupplementDraft] = useState("")
-  const [allRisksResolved, setAllRisksResolved] = useState(false)
   const [riskNotice, setRiskNotice] = useState<string | null>(null)
+  const { resolvedResults, editableContents, supplementResults } = reviewState
 
   const referenceVersion = useMemo(
     () => resolveReferenceVersion(task, version, versions, versionDetails),
@@ -692,30 +1028,107 @@ function RuntimeRiskView({
   const conflictItems = useMemo(() => buildRuntimeConflictItems(version, referenceVersion), [version, referenceVersion])
   const deleteItems = useMemo(() => buildRuntimeDeleteItems(version), [version])
   const supplementItems = useMemo(() => buildRuntimeSupplementItems(version), [version])
-  const pendingRecords = version?.manifest?.pendingRecords ?? []
-  const supplementCount = supplementItems.length
-  const pendingCount = allRisksResolved ? 0 : pendingRecords.length + conflictItems.length + deleteItems.length
+  const progress = buildRuntimeRiskProgress({
+    conflictItems,
+    deleteItems,
+    supplementItems,
+    resolvedResults,
+    supplementResults,
+  })
+  const pendingCount = progress.pendingCount
+  const firstUnresolvedSupplement = supplementItems.find((item) => !supplementResults[item.id])
+  const firstUnresolvedConflict = conflictItems.find((item) => !resolvedResults[item.id])
+  const firstUnresolvedDelete = deleteItems.find((item) => !resolvedResults[item.id])
+
+  useEffect(() => {
+    const currentTaskId = task?.id ?? null
+    setReviewState((current) =>
+      mergePersistedRiskReviewState({
+        previousTaskId: previousTaskIdRef.current,
+        currentTaskId,
+        current,
+        persisted: persistedReviewState,
+      }),
+    )
+    previousTaskIdRef.current = currentTaskId
+  }, [persistedReviewState, task?.id])
 
   useEffect(() => {
     if (!referenceVersion?.id || referenceVersion.parents !== undefined) return
     void onLoadVersionDetail?.(referenceVersion.id)
   }, [onLoadVersionDetail, referenceVersion])
 
-  function saveRiskResult(itemId: string, result: string) {
-    setResolvedResults((current) => ({ ...current, [itemId]: result }))
-    setAllRisksResolved(false)
+  function persistRiskReview(decisions: KnowledgeRiskReviewDecisionInput[], complete = false) {
+    void Promise.resolve(onSaveRiskReview?.({ decisions, complete })).catch((error) => {
+      setRiskNotice(error instanceof Error ? error.message : "保存风险处理结果失败")
+    })
+  }
+
+  function buildRiskReviewDecisions(): KnowledgeRiskReviewDecisionInput[] {
+    const decisions: KnowledgeRiskReviewDecisionInput[] = []
+    for (const [itemId, result] of Object.entries(resolvedResults)) {
+      const conflict = conflictItems.find((item) => item.id === itemId)
+      const itemType = conflict ? "conflict" : "delete"
+      decisions.push({
+        itemId,
+        itemType,
+        result,
+        content: editableContents[itemId],
+      })
+    }
+    for (const [itemId, result] of Object.entries(supplementResults)) {
+      decisions.push({ itemId, itemType: "supplement", result })
+    }
+    return decisions
+  }
+
+  function saveRiskResult(itemId: string, result: string, content?: string) {
+    setReviewState((current) => ({
+      ...current,
+      resolvedResults: { ...current.resolvedResults, [itemId]: result },
+    }))
+    const conflict = conflictItems.find((item) => item.id === itemId)
+    const decisionContent = content ?? editableContents[itemId]
+    persistRiskReview([
+      {
+        itemId,
+        itemType: conflict ? "conflict" : "delete",
+        result,
+        content: decisionContent,
+      },
+    ])
     setRiskNotice(`${result}，处理结果只影响当前任务`)
   }
 
   function markAllResolved() {
     const nextResults = Object.fromEntries([...conflictItems, ...deleteItems].map((item) => [item.id, "已处理"]))
-    setResolvedResults(nextResults)
-    setAllRisksResolved(true)
+    const nextSupplementResults = Object.fromEntries(supplementItems.map((item) => [item.id, "已处理"]))
+    setReviewState((current) => ({
+      ...current,
+      resolvedResults: nextResults,
+      supplementResults: nextSupplementResults,
+    }))
+    persistRiskReview([
+      ...Object.entries(nextResults).map(([itemId, result]) => ({
+        itemId,
+        itemType: conflictItems.some((item) => item.id === itemId) ? "conflict" as const : "delete" as const,
+        result,
+        content: editableContents[itemId],
+      })),
+      ...Object.entries(nextSupplementResults).map(([itemId, result]) => ({
+        itemId,
+        itemType: "supplement" as const,
+        result,
+      })),
+    ])
     setRiskNotice("风险与冲突已处理完成，可以进入清洗结果确认")
   }
 
   function updateEditableContent(itemId: string, content: string) {
-    setEditableContents((current) => ({ ...current, [itemId]: content }))
+    setReviewState((current) => ({
+      ...current,
+      editableContents: { ...current.editableContents, [itemId]: content },
+    }))
     setRiskNotice("本次内容已更新，后续处理会基于编辑后的内容")
   }
 
@@ -725,14 +1138,23 @@ function RuntimeRiskView({
   }
 
   function saveSupplementDraft(itemId: string) {
-    setSupplementResults((current) => ({ ...current, [itemId]: `已补充答案：${supplementDraft}` }))
+    const result = `已补充答案：${supplementDraft}`
+    setReviewState((current) => ({
+      ...current,
+      supplementResults: { ...current.supplementResults, [itemId]: result },
+    }))
+    persistRiskReview([{ itemId, itemType: "supplement", result, content: supplementDraft }])
     setActiveSupplementEditId(null)
     setSupplementDraft("")
     setRiskNotice("待补充内容已更新，后续可继续进入问答对确认")
   }
 
   function resolveSupplement(itemId: string, result: string) {
-    setSupplementResults((current) => ({ ...current, [itemId]: result }))
+    setReviewState((current) => ({
+      ...current,
+      supplementResults: { ...current.supplementResults, [itemId]: result },
+    }))
+    persistRiskReview([{ itemId, itemType: "supplement", result }])
     setActiveSupplementEditId(null)
     setSupplementDraft("")
     setRiskNotice(result)
@@ -743,9 +1165,9 @@ function RuntimeRiskView({
       <div className="flex flex-wrap gap-2">
         {[
           ["summary", "待处理事项"],
-          ["supplement", `待归类与待补充（${supplementCount}）`],
-          ["conflict", `合并冲突（${conflictItems.length}）`],
-          ["delete", `高风险删除（${deleteItems.length}）`],
+          ["supplement", `待归类与待补充（${progress.unresolvedSupplementCount}/${supplementItems.length}）`],
+          ["conflict", `合并冲突（${progress.unresolvedConflictCount}/${conflictItems.length}）`],
+          ["delete", `高风险删除（${progress.unresolvedDeleteCount}/${deleteItems.length}）`],
         ].map(([value, label]) => (
           <Button
             key={value}
@@ -780,9 +1202,9 @@ function RuntimeRiskView({
 
             <div className="mt-5 grid gap-4 md:grid-cols-4">
               <MetricCard label="待处理事项" value={`${pendingCount}`} helper="风险与人工确认项" tone={pendingCount > 0 ? "rose" : "green"} size="compact" />
-              <MetricCard label="待归类与待补充" value={`${supplementCount}`} helper="尚未形成正式问答对" tone="blue" size="compact" />
-              <MetricCard label="合并冲突" value={`${conflictItems.length}`} helper="同一问题存在不同口径" tone="amber" size="compact" />
-              <MetricCard label="高风险删除" value={`${deleteItems.length}`} helper="清洗删除需人工确认" tone="amber" size="compact" />
+              <MetricCard label="待归类与待补充" value={`${progress.unresolvedSupplementCount}`} helper={`总计 ${supplementItems.length} 条`} tone={progress.unresolvedSupplementCount > 0 ? "blue" : "green"} size="compact" />
+              <MetricCard label="合并冲突" value={`${progress.unresolvedConflictCount}`} helper={`总计 ${conflictItems.length} 条`} tone={progress.unresolvedConflictCount > 0 ? "amber" : "green"} size="compact" />
+              <MetricCard label="高风险删除" value={`${progress.unresolvedDeleteCount}`} helper={`总计 ${deleteItems.length} 条`} tone={progress.unresolvedDeleteCount > 0 ? "amber" : "green"} size="compact" />
             </div>
 
             <div className="mt-5">
@@ -794,12 +1216,12 @@ function RuntimeRiskView({
                       <div>
                         <p className="font-medium text-slate-950">待归类与待补充</p>
                         <p className="mt-1 text-slate-600">
-                          {supplementCount > 0
-                            ? `${supplementItems[0]?.title ?? "当前内容"}${supplementCount > 1 ? ` 等 ${supplementCount} 条内容` : ""} 尚未形成正式问答对，需要继续处理。`
+                          {progress.unresolvedSupplementCount > 0
+                            ? `${firstUnresolvedSupplement?.title ?? "当前内容"}${progress.unresolvedSupplementCount > 1 ? ` 等 ${progress.unresolvedSupplementCount} 条内容` : ""} 尚未形成正式问答对，需要继续处理。`
                             : "当前没有待归类或待补充确认的内容。"}
                         </p>
                       </div>
-                      {supplementCount > 0 ? (
+                      {progress.unresolvedSupplementCount > 0 ? (
                         <Button size="sm" variant="outline" onClick={() => setActiveRiskTab("supplement")}>
                           去处理
                         </Button>
@@ -811,12 +1233,12 @@ function RuntimeRiskView({
                       <div>
                         <p className="font-medium text-slate-950">合并冲突确认</p>
                         <p className="mt-1 text-slate-600">
-                          {conflictItems.length > 0
-                            ? `${conflictItems[0].title} 等 ${conflictItems.length} 条内容需要确认最终口径。`
+                          {progress.unresolvedConflictCount > 0
+                            ? `${firstUnresolvedConflict?.title ?? "当前冲突"}${progress.unresolvedConflictCount > 1 ? ` 等 ${progress.unresolvedConflictCount} 条内容` : ""}需要确认最终口径。`
                             : "当前没有需要人工确认的合并冲突。"}
                         </p>
                       </div>
-                      {conflictItems.length > 0 ? (
+                      {progress.unresolvedConflictCount > 0 ? (
                         <Button size="sm" variant="outline" onClick={() => setActiveRiskTab("conflict")}>
                           去处理
                         </Button>
@@ -828,12 +1250,12 @@ function RuntimeRiskView({
                       <div>
                         <p className="font-medium text-slate-950">高风险删除确认</p>
                         <p className="mt-1 text-slate-600">
-                          {deleteItems.length > 0
-                            ? `${deleteItems[0].title} 等 ${deleteItems.length} 条内容需要确认是否恢复到本轮版本。`
+                          {progress.unresolvedDeleteCount > 0
+                            ? `${firstUnresolvedDelete?.title ?? "当前高风险内容"}${progress.unresolvedDeleteCount > 1 ? ` 等 ${progress.unresolvedDeleteCount} 条内容` : ""}需要确认是否恢复到本轮版本。`
                             : "当前没有需要人工确认的高风险删除内容。"}
                         </p>
                       </div>
-                      {deleteItems.length > 0 ? (
+                      {progress.unresolvedDeleteCount > 0 ? (
                         <Button size="sm" variant="outline" onClick={() => setActiveRiskTab("delete")}>
                           去处理
                         </Button>
@@ -847,8 +1269,16 @@ function RuntimeRiskView({
             {pendingCount === 0 ? (
               <div className="mt-5 rounded-md border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-700">
                 风险与冲突已处理完成，可以进入清洗结果确认。
-                <Button size="sm" className="ml-3" onClick={() => onResolve("风险与冲突已处理，可以进入清洗结果确认")}>
-                  进入清洗结果确认
+                <Button
+                  size="sm"
+                  className="ml-3"
+                  disabled={isSavingRiskReview}
+                  onClick={() => {
+                    setRiskNotice("正在保存风险处理结果...")
+                    onResolve("风险与冲突已处理，可以进入清洗结果确认", buildRiskReviewDecisions())
+                  }}
+                >
+                  {isSavingRiskReview ? "正在保存..." : "进入清洗结果确认"}
                 </Button>
               </div>
             ) : null}
@@ -995,25 +1425,39 @@ function RuntimeRiskView({
 function RuntimeCleanedView({
   detailState,
   version,
-  onPublishToStg,
+  isGeneratingIndex = false,
+  onGenerateIndex,
 }: {
   detailState: DetailState
   version?: KnowledgeVersion | null
-  onPublishToStg: () => void
+  isGeneratingIndex?: boolean
+  onGenerateIndex: () => void
 }) {
   const copy = buildRuntimeCopy(detailState, null, version)
   const canEdit = detailState !== "risk"
-  const canPublishToStg = detailState === "review" && !copy.indexReady
-  const runtimeDrafts = useMemo(() => buildRuntimeDrafts(version), [version])
+  const canGenerateIndex = detailState === "review" && !copy.indexReady
+  const [draftPage, setDraftPage] = useState<KnowledgeParentPage | null>(null)
+  const [draftPageNumber, setDraftPageNumber] = useState(1)
+  const [draftKeywordInput, setDraftKeywordInput] = useState("")
+  const [draftKeyword, setDraftKeyword] = useState("")
+  const [isLoadingDrafts, setIsLoadingDrafts] = useState(false)
+  const [draftLoadError, setDraftLoadError] = useState<string | null>(null)
+  const runtimeDrafts = useMemo(
+    () => buildRuntimeDraftsFromParents(draftPage?.items ?? version?.parents ?? []),
+    [draftPage?.items, version?.parents],
+  )
   const [drafts, setDrafts] = useState(runtimeDrafts)
-  const [selectedTitle, setSelectedTitle] = useState(runtimeDrafts[0]?.title ?? "")
+  const [selectedDraftId, setSelectedDraftId] = useState(runtimeDrafts[0]?.id ?? "")
   const [activeDraftAction, setActiveDraftAction] = useState<{
     type: "edit" | "lock" | "regenerate" | "delete"
-    title: string
+    draftId: string
   } | null>(null)
   const [editDraft, setEditDraft] = useState({ title: runtimeDrafts[0]?.title ?? "", body: runtimeDrafts[0]?.body ?? "" })
-  const [lockedTitles, setLockedTitles] = useState<Record<string, string[]>>({})
+  const [lockedDrafts, setLockedDrafts] = useState<Record<string, string[]>>({})
   const [actionNotice, setActionNotice] = useState<string | null>(null)
+  const selectedDraft = drafts.find((draft) => draft.id === selectedDraftId) ?? drafts[0] ?? null
+  const totalDraftCount = draftPage?.total ?? resolveGeneratedDraftCount(version, runtimeDrafts.length)
+  const draftCountSummary = buildDraftCountSummary(totalDraftCount, totalDraftCount)
   const lockableFields = [
     "问题",
     "答案",
@@ -1031,9 +1475,74 @@ function RuntimeCleanedView({
     setActionNotice(message)
   }
 
+  useEffect(() => {
+    let active = true
+    queueMicrotask(() => {
+      if (!active) return
+      setDraftPage(null)
+      setDraftPageNumber(1)
+      setDraftKeyword("")
+      setDraftKeywordInput("")
+    })
+    return () => {
+      active = false
+    }
+  }, [version?.id])
+
+  useEffect(() => {
+    if (!version?.id) return
+
+    let active = true
+    queueMicrotask(() => {
+      if (!active) return
+      setIsLoadingDrafts(true)
+      setDraftLoadError(null)
+    })
+    void knowledgeApi
+      .listKnowledgeVersionParents(version.id, {
+        page: draftPageNumber,
+        pageSize: KNOWLEDGE_PARENT_PAGE_SIZE,
+        query: draftKeyword,
+      })
+      .then((nextPage) => {
+        if (!active) return
+        setDraftPage(nextPage)
+      })
+      .catch((error) => {
+        if (!active) return
+        setDraftLoadError(error instanceof Error ? error.message : "加载问答对草稿失败")
+      })
+      .finally(() => {
+        if (active) setIsLoadingDrafts(false)
+      })
+
+    return () => {
+      active = false
+    }
+  }, [draftKeyword, draftPageNumber, version?.id])
+
+  useEffect(() => {
+    let active = true
+    queueMicrotask(() => {
+      if (!active) return
+      setDrafts(runtimeDrafts)
+      setSelectedDraftId(runtimeDrafts[0]?.id ?? "")
+      setActiveDraftAction(null)
+    })
+    return () => {
+      active = false
+    }
+  }, [runtimeDrafts])
+
+  function submitDraftSearch(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setDraftPageNumber(1)
+    setDraftKeyword(draftKeywordInput.trim())
+  }
+
   function openDraftAction(type: "edit" | "lock" | "regenerate" | "delete", item: (typeof runtimeDrafts)[number]) {
-    setSelectedTitle(item.title)
-    setActiveDraftAction({ type, title: item.title })
+    setSelectedDraftId(item.id)
+    setActiveDraftAction({ type, draftId: item.id })
     if (type === "edit") {
       setEditDraft({ title: item.title, body: item.body })
     }
@@ -1046,12 +1555,13 @@ function RuntimeCleanedView({
     if (action === "删除") return openDraftAction("delete", item)
   }
 
-  function saveQuestionPair(originalTitle: string) {
-    const nextTitle = editDraft.title.trim() || originalTitle
+  function saveQuestionPair(draftId: string) {
+    const originalDraft = drafts.find((draft) => draft.id === draftId)
+    const nextTitle = editDraft.title.trim() || originalDraft?.title || "未命名问答对"
     const nextBody = editDraft.body.trim() || "暂无答案内容"
     setDrafts((current) =>
       current.map((draft) =>
-        draft.title === originalTitle
+        draft.id === draftId
           ? {
               ...draft,
               title: nextTitle,
@@ -1060,22 +1570,23 @@ function RuntimeCleanedView({
           : draft,
       ),
     )
-    setSelectedTitle(nextTitle)
+    setSelectedDraftId(draftId)
     setActiveDraftAction(null)
     showDraftNotice(`问答对已保存：${nextTitle}`)
   }
 
-  function saveLockedFields(title: string, fields: string[]) {
-    setLockedTitles((current) => ({ ...current, [title]: fields }))
+  function saveLockedFields(draftId: string, fields: string[]) {
+    const draftTitle = drafts.find((draft) => draft.id === draftId)?.title ?? "当前问答对"
+    setLockedDrafts((current) => ({ ...current, [draftId]: fields }))
     setActiveDraftAction(null)
-    showDraftNotice(`字段已锁定：${title} 的 ${fields.join("、")} 不会被重新生成覆盖`)
+    showDraftNotice(`字段已锁定：${draftTitle} 的 ${fields.join("、")} 不会被重新生成覆盖`)
   }
 
   function applyRegeneratedDraft(item: (typeof runtimeDrafts)[number]) {
     const regeneratedBody = `${item.body} 已补充适用范围、操作入口和例外说明。`
     setDrafts((current) =>
       current.map((draft) =>
-        draft.title === item.title
+        draft.id === item.id
           ? {
               ...draft,
               body: regeneratedBody,
@@ -1089,9 +1600,9 @@ function RuntimeCleanedView({
 
   function confirmDeleteDraft(item: (typeof runtimeDrafts)[number]) {
     setDrafts((current) => {
-      const next = current.filter((draft) => draft.title !== item.title)
-      if (selectedTitle === item.title) {
-        setSelectedTitle(next[0]?.title ?? "")
+      const next = current.filter((draft) => draft.id !== item.id)
+      if (selectedDraftId === item.id) {
+        setSelectedDraftId(next[0]?.id ?? "")
       }
       return next
     })
@@ -1105,22 +1616,69 @@ function RuntimeCleanedView({
         <div className="flex items-center justify-between">
           <p className="font-semibold">问答对草稿</p>
           <Badge variant={copy.indexReady ? "default" : "secondary"} className="rounded-md">
-            {copy.indexReady ? "已发布到 STG" : "待发布到 STG"}
+            {copy.indexReady ? "索引已生成" : "待生成索引"}
           </Badge>
         </div>
-        <div className="mt-4 space-y-2">
+        <div className="mt-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-3">
+          <p className="text-sm font-semibold text-slate-950">当前草稿 {draftCountSummary.currentCount} 条</p>
+          <p className="mt-1 text-xs text-slate-500">
+            当前页 {drafts.length} 条 / 本轮生成 {draftCountSummary.generatedCount} 条
+          </p>
+        </div>
+        <form className="mt-4 flex gap-2" onSubmit={submitDraftSearch}>
+          <input
+            type="text"
+            value={draftKeywordInput}
+            onChange={(event) => setDraftKeywordInput(event.target.value)}
+            className="min-h-9 min-w-0 flex-1 rounded-md border border-slate-200 px-3 text-sm outline-none transition placeholder:text-slate-400 focus:border-slate-400"
+            placeholder="搜索问答对"
+            aria-label="搜索问答对草稿"
+          />
+          <Button type="submit" variant="outline" size="sm">
+            搜索
+          </Button>
+        </form>
+        {draftLoadError ? (
+          <div className="mt-3 rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">
+            {draftLoadError}
+          </div>
+        ) : null}
+        <div className="mt-3 flex items-center justify-between gap-2 text-xs text-slate-500">
+          <span>{isLoadingDrafts ? "正在加载..." : `第 ${draftPage?.page ?? draftPageNumber} 页`}</span>
+          <div className="flex gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={(draftPage?.page ?? draftPageNumber) <= 1 || isLoadingDrafts}
+              onClick={() => setDraftPageNumber((current) => Math.max(1, current - 1))}
+            >
+              上一页
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={!draftPage || draftPage.page * draftPage.pageSize >= draftPage.total || isLoadingDrafts}
+              onClick={() => setDraftPageNumber((current) => current + 1)}
+            >
+              下一页
+            </Button>
+          </div>
+        </div>
+        <div aria-label="问答对草稿列表" className="mt-4 max-h-[420px] space-y-2 overflow-y-auto pr-1">
           {drafts.map((item) => {
-            const selected = item.title === selectedTitle
+            const selected = item.id === selectedDraftId
             return (
               <button
-                key={item.title}
+                key={item.id}
                 type="button"
                 className={cn(
                   "w-full rounded-md border px-3 py-3 text-left text-sm transition-colors hover:bg-slate-50",
                   selected ? "border-blue-300 bg-blue-50" : "border-slate-200 bg-white",
                 )}
                 onClick={() => {
-                  setSelectedTitle(item.title)
+                  setSelectedDraftId(item.id)
                   setActiveDraftAction(null)
                   showDraftNotice(`已切换到问答对：${item.title}`)
                 }}
@@ -1132,15 +1690,15 @@ function RuntimeCleanedView({
           })}
         </div>
         <div className="mt-4 rounded-md border border-slate-200 bg-slate-50 px-3 py-3 text-sm text-slate-600">
-          运营确认完成后，系统会在发布到 STG 时同步生成索引版本。
+          确认完成后点击生成索引，随后在索引版本查看 Parent / Chunks。
         </div>
-        {canPublishToStg ? (
-          <Button className="mt-4 w-full" onClick={onPublishToStg}>
-            生成索引并发布到 STG
+        {canGenerateIndex ? (
+          <Button className="mt-4 w-full" disabled={isGeneratingIndex} onClick={onGenerateIndex}>
+            {isGeneratingIndex ? "生成中" : "生成索引"}
           </Button>
         ) : (
           <div className="mt-4 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-3 text-sm text-emerald-700">
-            索引会在发布到 STG 时同步生成。
+            索引已生成，可在索引版本查看 Parent / Chunks。
           </div>
         )}
       </aside>
@@ -1152,47 +1710,53 @@ function RuntimeCleanedView({
           </div>
         ) : null}
 
-        {drafts.length === 0 ? (
+        {isLoadingDrafts ? (
+          <div className="rounded-lg border border-slate-200 bg-white p-6 text-sm text-slate-500">
+            正在加载问答对草稿...
+          </div>
+        ) : null}
+
+        {drafts.length === 0 && !isLoadingDrafts ? (
           <div className="rounded-lg border border-dashed border-slate-300 bg-white p-6 text-sm text-slate-600">
             当前没有问答对草稿。
           </div>
         ) : null}
 
-        {drafts.map((item) => (
-          <div key={item.title} className="rounded-lg border border-slate-200 bg-white p-5">
+        {selectedDraft ? (
+          <div key={selectedDraft.id} className="rounded-lg border border-slate-200 bg-white p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
-                <h3 className="font-semibold">{item.title}</h3>
-                <p className="mt-1 text-sm text-slate-500">来源：{item.source}</p>
+                <h3 className="font-semibold">{selectedDraft.title}</h3>
+                <p className="mt-1 text-sm text-slate-500">来源：{selectedDraft.source}</p>
                 <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-                  <MetadataFieldBox label="问法别名" fieldKey="question_aliases" value={item.question_aliases.join("、")} />
-                  <MetadataFieldBox label="intent" fieldKey="intent" value={item.intent} />
-                  <MetadataFieldBox label="业务域" fieldKey="domain" value={item.domain} />
-                  <MetadataFieldBox label="主题" fieldKey="subject" value={item.subject} />
-                  <MetadataFieldBox label="适用设备" fieldKey="device" value={item.device} />
-                  <MetadataFieldBox label="产品型号" fieldKey="product_model" value={item.product_model} />
-                  <MetadataFieldBox label="范围词" fieldKey="scope_terms" value={item.scope_terms.join("、")} />
-                  <MetadataFieldBox label="标准 FAQ" fieldKey="is_exact_faq" value={item.is_exact_faq === "true" ? "是" : item.is_exact_faq === "false" ? "否" : ""} />
+                  <MetadataFieldBox label="问法别名" fieldKey="question_aliases" value={selectedDraft.question_aliases.join("、")} />
+                  <MetadataFieldBox label="intent" fieldKey="intent" value={selectedDraft.intent} />
+                  <MetadataFieldBox label="业务域" fieldKey="domain" value={selectedDraft.domain} />
+                  <MetadataFieldBox label="主题" fieldKey="subject" value={selectedDraft.subject} />
+                  <MetadataFieldBox label="适用设备" fieldKey="device" value={selectedDraft.device} />
+                  <MetadataFieldBox label="产品型号" fieldKey="product_model" value={selectedDraft.product_model} />
+                  <MetadataFieldBox label="范围词" fieldKey="scope_terms" value={selectedDraft.scope_terms.join("、")} />
+                  <MetadataFieldBox label="标准 FAQ" fieldKey="is_exact_faq" value={selectedDraft.is_exact_faq === "true" ? "是" : selectedDraft.is_exact_faq === "false" ? "否" : ""} />
                 </div>
               </div>
             </div>
-            <Textarea className="mt-4 min-h-24" value={item.body} readOnly />
-            {item.question_signature ? (
-              <p className="mt-3 text-sm text-slate-500">questionSignature：{item.question_signature}</p>
+            <Textarea className="mt-4 min-h-24" value={selectedDraft.body} readOnly />
+            {selectedDraft.question_signature ? (
+              <p className="mt-3 text-sm text-slate-500">questionSignature：{selectedDraft.question_signature}</p>
             ) : null}
-            {lockedTitles[item.title]?.length ? (
+            {lockedDrafts[selectedDraft.id]?.length ? (
               <p className="mt-3 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
-                已锁定字段：{lockedTitles[item.title].join("、")}
+                已锁定字段：{lockedDrafts[selectedDraft.id].join("、")}
               </p>
             ) : null}
             <div className="mt-4 flex flex-wrap gap-2">
               {["编辑问答对", "锁定字段", "重新生成", "删除"].map((action) => (
-                <Button key={action} variant="outline" disabled={!canEdit} onClick={() => handleDraftAction(action, item)}>
+                <Button key={action} variant="outline" disabled={!canEdit} onClick={() => handleDraftAction(action, selectedDraft)}>
                   {action}
                 </Button>
               ))}
             </div>
-            {activeDraftAction?.title === item.title && activeDraftAction.type === "edit" ? (
+            {activeDraftAction?.draftId === selectedDraft.id && activeDraftAction.type === "edit" ? (
               <div className="mt-4 rounded-lg border border-blue-100 bg-blue-50 p-4 text-sm">
                 <p className="font-semibold text-slate-950">编辑问答对内容</p>
                 <label className="mt-3 block space-y-1">
@@ -1212,7 +1776,7 @@ function RuntimeCleanedView({
                   />
                 </label>
                 <div className="mt-3 flex flex-wrap gap-2">
-                  <Button size="sm" onClick={() => saveQuestionPair(item.title)}>
+                  <Button size="sm" onClick={() => saveQuestionPair(selectedDraft.id)}>
                     保存问答对
                   </Button>
                   <Button size="sm" variant="outline" onClick={() => setActiveDraftAction(null)}>
@@ -1221,7 +1785,7 @@ function RuntimeCleanedView({
                 </div>
               </div>
             ) : null}
-            {activeDraftAction?.title === item.title && activeDraftAction.type === "lock" ? (
+            {activeDraftAction?.draftId === selectedDraft.id && activeDraftAction.type === "lock" ? (
               <div className="mt-4 rounded-lg border border-emerald-100 bg-emerald-50 p-4 text-sm">
                 <p className="font-semibold text-slate-950">锁定字段设置</p>
                 <p className="mt-2 text-slate-600">锁定后，重新生成不会覆盖这些字段。</p>
@@ -1233,7 +1797,7 @@ function RuntimeCleanedView({
                   ))}
                 </div>
                 <div className="mt-3 flex flex-wrap gap-2">
-                  <Button size="sm" onClick={() => saveLockedFields(item.title, lockableFields)}>
+                  <Button size="sm" onClick={() => saveLockedFields(selectedDraft.id, lockableFields)}>
                     保存锁定字段
                   </Button>
                   <Button size="sm" variant="outline" onClick={() => setActiveDraftAction(null)}>
@@ -1242,12 +1806,12 @@ function RuntimeCleanedView({
                 </div>
               </div>
             ) : null}
-            {activeDraftAction?.title === item.title && activeDraftAction.type === "regenerate" ? (
+            {activeDraftAction?.draftId === selectedDraft.id && activeDraftAction.type === "regenerate" ? (
               <div className="mt-4 rounded-lg border border-amber-100 bg-amber-50 p-4 text-sm">
                 <p className="font-semibold text-slate-950">重新生成预览</p>
-                <p className="mt-2 leading-6 text-slate-700">{item.body} 已补充适用范围、操作入口和例外说明。</p>
+                <p className="mt-2 leading-6 text-slate-700">{selectedDraft.body} 已补充适用范围、操作入口和例外说明。</p>
                 <div className="mt-3 flex flex-wrap gap-2">
-                  <Button size="sm" onClick={() => applyRegeneratedDraft(item)}>
+                  <Button size="sm" onClick={() => applyRegeneratedDraft(selectedDraft)}>
                     应用生成结果
                   </Button>
                   <Button size="sm" variant="outline" onClick={() => setActiveDraftAction(null)}>
@@ -1256,12 +1820,12 @@ function RuntimeCleanedView({
                 </div>
               </div>
             ) : null}
-            {activeDraftAction?.title === item.title && activeDraftAction.type === "delete" ? (
+            {activeDraftAction?.draftId === selectedDraft.id && activeDraftAction.type === "delete" ? (
               <div className="mt-4 rounded-lg border border-rose-100 bg-rose-50 p-4 text-sm">
                 <p className="font-semibold text-slate-950">删除确认</p>
                 <p className="mt-2 text-slate-600">删除后，本条问答对不会进入本轮索引。</p>
                 <div className="mt-3 flex flex-wrap gap-2">
-                  <Button size="sm" variant="destructive" onClick={() => confirmDeleteDraft(item)}>
+                  <Button size="sm" variant="destructive" onClick={() => confirmDeleteDraft(selectedDraft)}>
                     确认删除
                   </Button>
                   <Button size="sm" variant="outline" onClick={() => setActiveDraftAction(null)}>
@@ -1271,7 +1835,7 @@ function RuntimeCleanedView({
               </div>
             ) : null}
           </div>
-        ))}
+        ) : null}
       </section>
     </div>
   )
@@ -1522,31 +2086,129 @@ function RuntimeIndexVersionView({
   const [selectedIndexTab, setSelectedIndexTab] = useState<"overview" | "build" | "content">("overview")
   const [selectedParentId, setSelectedParentId] = useState<string | null>(null)
   const [indexSearch, setIndexSearch] = useState("")
+  const [indexSearchInput, setIndexSearchInput] = useState("")
+  const [indexParentPageNumber, setIndexParentPageNumber] = useState(1)
+  const [indexParentPage, setIndexParentPage] = useState<KnowledgeParentPage | null>(null)
+  const [isLoadingIndexParents, setIsLoadingIndexParents] = useState(false)
+  const [indexParentLoadError, setIndexParentLoadError] = useState<string | null>(null)
+  const [indexChunksByParentId, setIndexChunksByParentId] = useState<Record<string, KnowledgeChunk[]>>({})
+  const [loadingIndexChunkParentId, setLoadingIndexChunkParentId] = useState<string | null>(null)
+  const [indexChunkLoadError, setIndexChunkLoadError] = useState<string | null>(null)
   const [indexNotice, setIndexNotice] = useState<string | null>(null)
   const [expandedChunkIds, setExpandedChunkIds] = useState<Record<string, boolean>>({})
   const selectedIndexVersion = indexVersions.find((item) => item.id === selectedIndexVersionId) ?? null
   const linkedVersion =
     (selectedIndexVersion ? versionDetails[selectedIndexVersion.knowledgeVersionId] ?? versions.find((item) => item.id === selectedIndexVersion.knowledgeVersionId) : null) ?? null
-  const searchText = indexSearch.trim().toLowerCase()
-  const filteredParents =
-    linkedVersion?.parents?.filter((parent) => {
-      const chunkText = (linkedVersion.chunks ?? [])
-        .filter((chunk) => chunk.parentId === parent.id)
-        .map((chunk) => `${chunk.id} ${chunk.chunkText} ${chunk.embeddingText}`)
-        .join(" ")
-      const haystack = `${parent.id} ${parent.question} ${parent.answer} ${parent.questionAliases.join(" ")} ${chunkText}`
-      return !searchText || haystack.toLowerCase().includes(searchText)
-    }) ?? []
+  const stageSummary = linkedVersion?.stageSummary ?? selectedIndexVersion?.stageSummary ?? null
+  const coverageAudit = linkedVersion?.coverageAudit ?? null
+  const filteredParents = indexParentPage?.items ?? []
   const selectedParent = filteredParents.find((parent) => parent.id === selectedParentId) ?? filteredParents[0] ?? null
+  const selectedParentChunks = selectedParent ? indexChunksByParentId[selectedParent.id] ?? [] : []
+  const indexParentTotalPages = indexParentPage ? Math.max(1, Math.ceil(indexParentPage.total / indexParentPage.pageSize)) : 1
+  const isLoadingSelectedParentChunks = Boolean(selectedParent && loadingIndexChunkParentId === selectedParent.id)
+  const orphanCount = coverageAudit?.orphanRecords.length ?? stageSummary?.orphanCount ?? 0
+  const ambiguityCount = coverageAudit?.ambiguityRecords.length ?? stageSummary?.ambiguityCount ?? 0
+  const auditStatusLabel = linkedVersion
+    ? formatAuditStatus(linkedVersion)
+    : orphanCount > 0 || ambiguityCount > 0
+      ? "需关注"
+      : "正常"
+  const auditStatusIsNormal = coverageAudit?.auditStatus === "normal" || (!coverageAudit && orphanCount === 0 && ambiguityCount === 0)
 
-  async function openIndexVersion(record: KnowledgeIndexVersion) {
+  useEffect(() => {
+    if (!selectedIndexVersion) return
+
+    let active = true
+    queueMicrotask(() => {
+      if (!active) return
+      setIsLoadingIndexParents(true)
+      setIndexParentLoadError(null)
+    })
+    void knowledgeApi
+      .listKnowledgeVersionParents(selectedIndexVersion.knowledgeVersionId, {
+        page: indexParentPageNumber,
+        pageSize: KNOWLEDGE_PARENT_PAGE_SIZE,
+        query: indexSearch,
+      })
+      .then((nextPage) => {
+        if (!active) return
+        setIndexParentPage(nextPage)
+        setSelectedParentId((current) => {
+          if (current && nextPage.items.some((parent) => parent.id === current)) return current
+          return nextPage.items[0]?.id ?? null
+        })
+      })
+      .catch((error) => {
+        if (!active) return
+        setIndexParentLoadError(error instanceof Error ? error.message : "加载索引 Parent 失败")
+      })
+      .finally(() => {
+        if (active) setIsLoadingIndexParents(false)
+      })
+
+    return () => {
+      active = false
+    }
+  }, [indexParentPageNumber, indexSearch, selectedIndexVersion])
+
+  useEffect(() => {
+    if (!selectedIndexVersion || !selectedParent) return
+    if (indexChunksByParentId[selectedParent.id]) return
+
+    let active = true
+    const parentId = selectedParent.id
+    queueMicrotask(() => {
+      if (!active) return
+      setLoadingIndexChunkParentId(parentId)
+      setIndexChunkLoadError(null)
+    })
+    void knowledgeApi
+      .listKnowledgeVersionChunks(selectedIndexVersion.knowledgeVersionId, selectedParent.id)
+      .then((chunks) => {
+        if (!active) return
+        setIndexChunksByParentId((current) => ({ ...current, [parentId]: chunks }))
+      })
+      .catch((error) => {
+        if (!active) return
+        setIndexChunkLoadError(error instanceof Error ? error.message : "加载索引 Chunk 失败")
+      })
+      .finally(() => {
+        if (active) setLoadingIndexChunkParentId((current) => (current === parentId ? null : current))
+      })
+
+    return () => {
+      active = false
+    }
+  }, [indexChunksByParentId, selectedIndexVersion, selectedParent])
+
+  function openIndexVersion(record: KnowledgeIndexVersion) {
     setSelectedIndexVersionId(record.id)
     setSelectedIndexTab("overview")
     setSelectedParentId(null)
     setIndexSearch("")
+    setIndexSearchInput("")
+    setIndexParentPageNumber(1)
+    setIndexParentPage(null)
+    setIsLoadingIndexParents(true)
+    setIndexParentLoadError(null)
+    setIndexChunkLoadError(null)
+    setIndexChunksByParentId({})
+    setLoadingIndexChunkParentId(null)
     setIndexNotice(null)
     setExpandedChunkIds({})
-    await onLoadVersionDetail?.(record.knowledgeVersionId)
+    void Promise.resolve(onLoadVersionDetail?.(record.knowledgeVersionId)).catch((error) => {
+      setIndexNotice(error instanceof Error ? error.message : "加载知识版本详情失败")
+    })
+  }
+
+  function submitIndexSearch(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setIndexParentPageNumber(1)
+    setIndexParentPage(null)
+    setIsLoadingIndexParents(true)
+    setIndexParentLoadError(null)
+    setIndexSearch(indexSearchInput.trim())
+    setIndexNotice(null)
   }
 
   function toggleChunkDetails(chunkId: string) {
@@ -1609,7 +2271,7 @@ function RuntimeIndexVersionView({
         </div>
       </section>
 
-      {selectedIndexVersion && linkedVersion ? (
+      {selectedIndexVersion ? (
         <>
           <button type="button" aria-label="关闭索引版本抽屉" className="fixed inset-0 z-40 bg-slate-950/30" onClick={() => setSelectedIndexVersionId(null)} />
           <aside role="dialog" aria-modal="true" aria-label={`${selectedIndexVersion.id}索引版本详情`} className="fixed inset-y-0 right-0 z-50 flex w-full max-w-5xl flex-col border-l border-slate-200 bg-white shadow-2xl">
@@ -1650,36 +2312,84 @@ function RuntimeIndexVersionView({
                 {selectedIndexTab === "content" ? (
                   <div className="mt-4 border-t border-slate-200 px-3 pt-4">
                     <p className="text-xs font-semibold text-slate-500">Parent 列表</p>
-                    <div className="mt-3 flex gap-2">
+                    <p className="mt-1 text-xs text-slate-500">
+                      {indexParentPage ? `共 ${indexParentPage.total} 条 / 第 ${indexParentPage.page} 页` : `共 ${selectedIndexVersion.parentCount} 条`}
+                    </p>
+                    <form className="mt-3 flex gap-2" onSubmit={submitIndexSearch}>
                       <input
                         type="text"
                         className="min-h-9 min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-3 text-sm outline-none transition placeholder:text-slate-400 focus:border-slate-400"
                         placeholder="搜索 parent / chunk"
                         aria-label="搜索 parent / chunk"
-                        value={indexSearch}
+                        value={indexSearchInput}
                         onChange={(event) => {
-                          setIndexSearch(event.target.value)
+                          setIndexSearchInput(event.target.value)
                           setIndexNotice(null)
                         }}
                       />
-                      <Button size="sm" variant="outline" onClick={() => setIndexNotice("已筛选 parent / chunk")}>搜索</Button>
-                    </div>
+                      <Button type="submit" size="sm" variant="outline">搜索</Button>
+                    </form>
                     <div className="mt-4 space-y-2">
-                      {filteredParents.map((parent) => (
-                        <button
-                          key={parent.id}
-                          type="button"
-                          className={cn(
-                            "w-full rounded-md border px-3 py-3 text-left text-sm transition",
-                            selectedParent?.id === parent.id ? "border-blue-200 bg-white text-slate-950 shadow-sm" : "border-transparent text-slate-600 hover:bg-white",
-                          )}
-                          onClick={() => setSelectedParentId(parent.id)}
-                        >
-                          <span className="block font-medium">{parent.question}</span>
-                          <span className="mt-1 block text-xs text-slate-500">{parent.id}</span>
-                        </button>
-                      ))}
+                      {isLoadingIndexParents ? (
+                        <div className="rounded-md border border-slate-200 bg-white px-3 py-3 text-sm text-slate-500">正在加载 Parent...</div>
+                      ) : indexParentLoadError ? (
+                        <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-3 text-sm text-rose-700">{indexParentLoadError}</div>
+                      ) : filteredParents.length > 0 ? (
+                        filteredParents.map((parent) => (
+                          <button
+                            key={parent.id}
+                            type="button"
+                            className={cn(
+                              "w-full rounded-md border px-3 py-3 text-left text-sm transition",
+                              selectedParent?.id === parent.id ? "border-blue-200 bg-white text-slate-950 shadow-sm" : "border-transparent text-slate-600 hover:bg-white",
+                            )}
+                            onClick={() => {
+                              setSelectedParentId(parent.id)
+                              setIndexChunkLoadError(null)
+                              if (!indexChunksByParentId[parent.id]) setLoadingIndexChunkParentId(parent.id)
+                            }}
+                          >
+                            <span className="block font-medium">{parent.question}</span>
+                            <span className="mt-1 block text-xs text-slate-500">{parent.id}</span>
+                          </button>
+                        ))
+                      ) : (
+                        <div className="rounded-md border border-dashed border-slate-200 bg-white px-3 py-3 text-sm text-slate-500">没有匹配的 Parent。</div>
+                      )}
                     </div>
+                    {indexParentPage ? (
+                      <div className="mt-4 flex items-center justify-between gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={indexParentPage.page <= 1 || isLoadingIndexParents}
+                          onClick={() => {
+                            setIndexParentPage(null)
+                            setIsLoadingIndexParents(true)
+                            setIndexParentLoadError(null)
+                            setIndexParentPageNumber((page) => Math.max(1, page - 1))
+                          }}
+                        >
+                          上一页
+                        </Button>
+                        <span className="text-xs text-slate-500">{indexParentPage.page} / {indexParentTotalPages}</span>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={indexParentPage.page >= indexParentTotalPages || isLoadingIndexParents}
+                          onClick={() => {
+                            setIndexParentPage(null)
+                            setIsLoadingIndexParents(true)
+                            setIndexParentLoadError(null)
+                            setIndexParentPageNumber((page) => Math.min(indexParentTotalPages, page + 1))
+                          }}
+                        >
+                          下一页
+                        </Button>
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
               </nav>
@@ -1702,8 +2412,8 @@ function RuntimeIndexVersionView({
                       <div className="mt-3 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
                         <GateBox label="Parent 数" value={`${selectedIndexVersion.parentCount}`} />
                         <GateBox label="Chunk 数" value={`${selectedIndexVersion.chunkCount}`} />
-                        <GateBox label="待归类内容" value={`${linkedVersion.coverageAudit.orphanRecords.length}`} />
-                        <GateBox label="可能重复内容" value={`${linkedVersion.coverageAudit.ambiguityRecords.length}`} />
+                        <GateBox label="待归类内容" value={`${orphanCount}`} />
+                        <GateBox label="可能重复内容" value={`${ambiguityCount}`} />
                       </div>
                     </section>
                   </section>
@@ -1713,18 +2423,18 @@ function RuntimeIndexVersionView({
                     <section className="rounded-lg border border-slate-200 bg-slate-50 p-4">
                       <h4 className="font-semibold text-slate-950">Stage 1-9 清洗摘要</h4>
                       <div className="mt-3 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-                        <GateBox label="source 数" value={`${linkedVersion.stageSummary.sourceCount}`} />
-                        <GateBox label="排除数" value={`${linkedVersion.stageSummary.excludedCount}`} />
-                        <GateBox label="高风险数" value={`${linkedVersion.stageSummary.highRiskCount}`} />
-                        <GateBox label="approved for stage10" value={`${linkedVersion.stageSummary.approvedCount}`} />
-                        <GateBox label="pending / blocked 数" value={`${linkedVersion.stageSummary.pendingCount} / ${linkedVersion.stageSummary.blockedCount}`} />
-                        <GateBox label="原始记录数" value={`${linkedVersion.stageSummary.rawRecordCount}`} />
+                        <GateBox label="source 数" value={`${stageSummary?.sourceCount ?? 0}`} />
+                        <GateBox label="排除数" value={`${stageSummary?.excludedCount ?? 0}`} />
+                        <GateBox label="高风险数" value={`${stageSummary?.highRiskCount ?? 0}`} />
+                        <GateBox label="approved for stage10" value={`${stageSummary?.approvedCount ?? 0}`} />
+                        <GateBox label="pending / blocked 数" value={`${stageSummary?.pendingCount ?? 0} / ${stageSummary?.blockedCount ?? 0}`} />
+                        <GateBox label="原始记录数" value={`${stageSummary?.rawRecordCount ?? 0}`} />
                       </div>
                     </section>
                     <section className="rounded-lg border border-slate-200 bg-white p-4">
                       <h4 className="font-semibold text-slate-950">Stage 1-11 数量快照</h4>
                       <div className="mt-3 space-y-2">
-                        {linkedVersion.stageSummary.stageCounts.map((item) => (
+                        {(stageSummary?.stageCounts ?? []).map((item) => (
                           <div key={item.stage} className="flex flex-wrap justify-between gap-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-sm">
                             <span className="font-medium text-slate-700">{item.stage}</span>
                             <span className="text-slate-600">{item.value}</span>
@@ -1732,13 +2442,13 @@ function RuntimeIndexVersionView({
                         ))}
                       </div>
                     </section>
-                    <section className={cn("rounded-lg border p-4", linkedVersion.coverageAudit.auditStatus === "normal" ? "border-slate-200 bg-white" : "border-rose-200 bg-rose-50")}>
+                    <section className={cn("rounded-lg border p-4", auditStatusIsNormal ? "border-slate-200 bg-white" : "border-rose-200 bg-rose-50")}>
                       <h4 className="font-semibold text-slate-950">Stage 11 覆盖率审计</h4>
                       <div className="mt-3 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-                        <GateBox label="覆盖率结果" value={`${linkedVersion.coverageAudit.coverage}%`} />
-                        <GateBox label="审计状态" value={formatAuditStatus(linkedVersion)} />
-                        <GateBox label="待归类内容（orphan）" value={`${linkedVersion.coverageAudit.orphanRecords.length}`} />
-                        <GateBox label="可能重复内容（ambiguity）" value={`${linkedVersion.coverageAudit.ambiguityRecords.length}`} />
+                        <GateBox label="覆盖率结果" value={`${coverageAudit?.coverage ?? stageSummary?.coverage ?? 0}%`} />
+                        <GateBox label="审计状态" value={auditStatusLabel} />
+                        <GateBox label="待归类内容（orphan）" value={`${orphanCount}`} />
+                        <GateBox label="可能重复内容（ambiguity）" value={`${ambiguityCount}`} />
                       </div>
                     </section>
                   </section>
@@ -1779,40 +2489,50 @@ function RuntimeIndexVersionView({
                               <p className="text-sm font-semibold text-slate-950">Chunks 信息</p>
                               <p className="mt-1 text-xs text-slate-500">当前 Parent 下的索引片段。</p>
                             </div>
-                            {(linkedVersion.chunks ?? []).filter((chunk) => chunk.parentId === selectedParent.id).map((chunk) => {
-                              const expanded = expandedChunkIds[chunk.id] ?? false
-                              return (
-                                <article key={chunk.id} className="rounded-lg border border-slate-200 bg-white p-4">
-                                  <div className="flex flex-wrap items-center justify-between gap-3">
-                                    <div className="space-y-1 text-sm">
-                                      <p className="font-medium text-slate-950">{chunk.sectionTitle}</p>
-                                      <p className="text-xs text-slate-500">chunkOrder：{chunk.chunkOrder} / chunkType：{chunk.chunkType}</p>
-                                    </div>
-                                    <Button size="sm" variant="outline" onClick={() => toggleChunkDetails(chunk.id)}>
-                                      {expanded ? "收起详情" : "详情"}
-                                    </Button>
-                                  </div>
-                                  <div className="mt-3 rounded-md border border-slate-200 bg-slate-50 p-3 text-sm leading-6 text-slate-700">
-                                    {chunk.chunkText}
-                                  </div>
-                                  {expanded ? (
-                                    <div className="mt-3 space-y-3 text-sm">
-                                      <div>
-                                        <div className="mb-1 font-semibold text-slate-950">embeddingText</div>
-                                        <div className="rounded-md border border-slate-200 bg-slate-50 p-3 whitespace-pre-wrap text-slate-700">{chunk.embeddingText}</div>
+                            {isLoadingSelectedParentChunks ? (
+                              <div className="rounded-lg border border-slate-200 bg-white p-4 text-sm text-slate-500">正在加载当前 Parent 的 Chunks...</div>
+                            ) : indexChunkLoadError ? (
+                              <div className="rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">{indexChunkLoadError}</div>
+                            ) : selectedParentChunks.length > 0 ? (
+                              selectedParentChunks.map((chunk) => {
+                                const expanded = expandedChunkIds[chunk.id] ?? false
+                                return (
+                                  <article key={chunk.id} className="rounded-lg border border-slate-200 bg-white p-4">
+                                    <div className="flex flex-wrap items-center justify-between gap-3">
+                                      <div className="space-y-1 text-sm">
+                                        <p className="font-medium text-slate-950">{chunk.sectionTitle}</p>
+                                        <p className="text-xs text-slate-500">chunkOrder：{chunk.chunkOrder} / chunkType：{chunk.chunkType}</p>
                                       </div>
-                                      <div className="rounded-md border border-slate-200 bg-slate-50 p-3 text-slate-700">
-                                        metadata：{Object.keys(chunk.metadata ?? {}).length > 0 ? JSON.stringify(chunk.metadata) : "无"}
-                                      </div>
+                                      <Button size="sm" variant="outline" onClick={() => toggleChunkDetails(chunk.id)}>
+                                        {expanded ? "收起详情" : "详情"}
+                                      </Button>
                                     </div>
-                                  ) : null}
-                                </article>
-                              )
-                            })}
+                                    <div className="mt-3 rounded-md border border-slate-200 bg-slate-50 p-3 text-sm leading-6 text-slate-700">
+                                      {chunk.chunkText}
+                                    </div>
+                                    {expanded ? (
+                                      <div className="mt-3 space-y-3 text-sm">
+                                        <div>
+                                          <div className="mb-1 font-semibold text-slate-950">embeddingText</div>
+                                          <div className="rounded-md border border-slate-200 bg-slate-50 p-3 whitespace-pre-wrap text-slate-700">{chunk.embeddingText}</div>
+                                        </div>
+                                        <div className="rounded-md border border-slate-200 bg-slate-50 p-3 text-slate-700">
+                                          metadata：{Object.keys(chunk.metadata ?? {}).length > 0 ? JSON.stringify(chunk.metadata) : "无"}
+                                        </div>
+                                      </div>
+                                    ) : null}
+                                  </article>
+                                )
+                              })
+                            ) : (
+                              <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 p-4 text-sm text-slate-500">当前 Parent 没有 Chunk。</div>
+                            )}
                           </section>
                         </>
                       ) : (
-                        <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 p-8 text-center text-sm text-slate-500">当前版本还没有加载 Parent / Chunks 详情。</div>
+                        <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 p-8 text-center text-sm text-slate-500">
+                          {isLoadingIndexParents ? "正在加载 Parent / Chunks 详情。" : "当前筛选条件下没有 Parent。"}
+                        </div>
                       )}
                     </div>
                   </section>
@@ -1831,12 +2551,24 @@ type RiskTab = "summary" | "supplement" | "conflict" | "delete"
 interface ConflictRiskItem {
   id: string
   title: string
+  currentTitle?: string
   currentSource: string
   currentText: string
+  incomingTitle?: string
   incomingSource: string
   incomingText: string
   suggestion: string
   suggestionTone: "blue" | "amber"
+}
+
+export function buildConflictActionCopy(item: Pick<ConflictRiskItem, "currentTitle" | "incomingTitle">) {
+  const isSameRunConflict = item.currentTitle === "本次文档库内容" && item.incomingTitle === "本次文档库内容"
+  return {
+    leftLabel: isSameRunConflict ? "使用左侧内容" : "保留当前知识版本内容",
+    leftResult: isSameRunConflict ? "已使用左侧内容" : "已保留当前知识版本内容",
+    rightLabel: isSameRunConflict ? "使用右侧内容" : "使用本次文档库内容",
+    rightResult: isSameRunConflict ? "已使用右侧内容" : "已采用本次文档库内容",
+  }
 }
 
 interface DeleteRiskItem {
@@ -1847,6 +2579,7 @@ interface DeleteRiskItem {
   keptText: string
   category: string
   reason: string
+  deleteSuggestion: string
   stage: string
 }
 
@@ -1913,6 +2646,7 @@ const deleteRiskItems: DeleteRiskItem[] = [
     keptText: "问：如何安全处理化学品泄漏事故？\n\n答：立即疏散泄漏区域内的人员。请立即联系危险品处理部门介入。",
     category: "合规风险",
     reason: "关键安全警告可能被误删，需要人工确认是否恢复。",
+    deleteSuggestion: "命中高风险关键词：legal、compliance。建议删除这条内容，不纳入本轮知识版本。",
     stage: "清洗阶段",
   },
 ]
@@ -2110,7 +2844,7 @@ function ConflictRiskPanel({
   locked: boolean
   resolvedResults: Record<string, string>
   editableContents: Record<string, string>
-  onResolve: (itemId: string, result: string) => void
+  onResolve: (itemId: string, result: string, content?: string) => void
   onUpdateEditableContent: (itemId: string, content: string) => void
 }) {
   const [filterNotice, setFilterNotice] = useState<string | null>(null)
@@ -2160,7 +2894,7 @@ function DeleteRiskPanel({
   locked: boolean
   resolvedResults: Record<string, string>
   editableContents: Record<string, string>
-  onResolve: (itemId: string, result: string) => void
+  onResolve: (itemId: string, result: string, content?: string) => void
   onUpdateEditableContent: (itemId: string, content: string) => void
 }) {
   return (
@@ -2201,10 +2935,11 @@ function ConflictRiskCard({
   editableContent?: string
   locked: boolean
   compact?: boolean
-  onResolve: (itemId: string, result: string) => void
+  onResolve: (itemId: string, result: string, content?: string) => void
   onUpdateEditableContent: (itemId: string, content: string) => void
 }) {
   const currentRoundContent = editableContent ?? item.incomingText
+  const actionCopy = buildConflictActionCopy(item)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(currentRoundContent)
 
@@ -2231,8 +2966,8 @@ function ConflictRiskCard({
       </div>
 
       <div className="mt-4 grid gap-3 md:grid-cols-2">
-        <RiskTextBox title="当前知识版本内容" source={item.currentSource} content={item.currentText} />
-        <RiskTextBox title="本次文档库内容" source={item.incomingSource} content={currentRoundContent} accent="add" />
+        <RiskTextBox title={item.currentTitle ?? "当前知识版本内容"} source={item.currentSource} content={item.currentText} />
+        <RiskTextBox title={item.incomingTitle ?? "本次文档库内容"} source={item.incomingSource} content={currentRoundContent} accent="add" />
       </div>
 
       {editing ? (
@@ -2278,16 +3013,16 @@ function ConflictRiskCard({
           size="sm"
           variant="outline"
           disabled={locked || Boolean(resolvedResult)}
-          onClick={() => onResolve(item.id, "已保留当前知识版本内容")}
+          onClick={() => onResolve(item.id, actionCopy.leftResult, item.currentText)}
         >
-          保留当前知识版本内容
+          {actionCopy.leftLabel}
         </Button>
         <Button
           size="sm"
           disabled={locked || Boolean(resolvedResult)}
-          onClick={() => onResolve(item.id, "已采用本次文档库内容")}
+          onClick={() => onResolve(item.id, actionCopy.rightResult, currentRoundContent)}
         >
-          使用本次文档库内容
+          {actionCopy.rightLabel}
         </Button>
         <Button
           size="sm"
@@ -2316,11 +3051,11 @@ function DeleteRiskCard({
   editableContent?: string
   locked: boolean
   compact?: boolean
-  onResolve: (itemId: string, result: string) => void
+  onResolve: (itemId: string, result: string, content?: string) => void
   onUpdateEditableContent: (itemId: string, content: string) => void
 }) {
   const hasResultContent = Boolean(resolvedResult) || Boolean(editableContent)
-  const defaultSuggestion = "当前建议删除这条内容，不纳入本轮知识版本。"
+  const defaultSuggestion = item.deleteSuggestion
   const currentRoundContent = editableContent ?? item.keptText
   const resultContent =
     editableContent ??
@@ -2352,10 +3087,6 @@ function DeleteRiskCard({
         <Badge variant={resolvedResult ? "default" : "destructive"} className="rounded-md">
           {resolvedResult ?? "待处理"}
         </Badge>
-      </div>
-
-      <div className="mt-4 rounded-md border border-rose-200 bg-rose-50 p-3 text-sm leading-6 text-rose-700">
-        <b>为什么需要确认：</b> {item.reason} 你的决定只对当前任务生效，不会变成全局规则。
       </div>
 
       <div className="mt-4 grid gap-3 md:grid-cols-2">
@@ -2397,14 +3128,14 @@ function DeleteRiskCard({
           size="sm"
           variant="outline"
           disabled={locked || Boolean(resolvedResult)}
-          onClick={() => onResolve(item.id, "已保持删除")}
+          onClick={() => onResolve(item.id, "已保持删除", "本轮继续保持删除，不纳入知识版本。")}
         >
           保持删除
         </Button>
         <Button
           size="sm"
           disabled={locked || Boolean(resolvedResult)}
-          onClick={() => onResolve(item.id, "已恢复到本轮内容")}
+          onClick={() => onResolve(item.id, "已恢复到本轮内容", currentRoundContent)}
         >
           恢复到本轮内容
         </Button>
@@ -2457,14 +3188,14 @@ function MetadataFieldBox({ label, fieldKey, value }: { label: string; fieldKey:
 
 function CleanedView({
   detailState,
-  onPublishToStg,
+  onGenerateIndex,
 }: {
   detailState: DetailState
-  onPublishToStg: () => void
+  onGenerateIndex: () => void
 }) {
   const copy = stateCopy(detailState)
   const canEdit = detailState !== "risk"
-  const canPublishToStg = detailState === "review" && !copy.indexReady
+  const canGenerateIndex = detailState === "review" && !copy.indexReady
   const [drafts, setDrafts] = useState(cleanedDrafts)
   const [selectedTitle, setSelectedTitle] = useState(cleanedDrafts[0]?.title ?? "")
   const [activeDraftAction, setActiveDraftAction] = useState<{
@@ -2474,6 +3205,7 @@ function CleanedView({
   const [editDraft, setEditDraft] = useState({ title: cleanedDrafts[0]?.title ?? "", body: cleanedDrafts[0]?.body ?? "" })
   const [lockedTitles, setLockedTitles] = useState<Record<string, string[]>>({})
   const [actionNotice, setActionNotice] = useState<string | null>(null)
+  const draftCountSummary = buildDraftCountSummary(drafts.length, cleanedDrafts.length)
   const lockableFields = [
     "问题",
     "答案",
@@ -2579,10 +3311,16 @@ function CleanedView({
         <div className="flex items-center justify-between">
           <p className="font-semibold">问答对草稿</p>
           <Badge variant={copy.indexReady ? "default" : "secondary"} className="rounded-md">
-            {copy.indexReady ? "已发布到 STG" : "待发布到 STG"}
+            {copy.indexReady ? "索引已生成" : "待生成索引"}
           </Badge>
         </div>
-        <div className="mt-4 space-y-2">
+        <div className="mt-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-3">
+          <p className="text-sm font-semibold text-slate-950">当前草稿 {draftCountSummary.currentCount} 条</p>
+          <p className="mt-1 text-xs text-slate-500">
+            本轮生成 {draftCountSummary.generatedCount} 条 / 已移除 {draftCountSummary.removedCount} 条
+          </p>
+        </div>
+        <div aria-label="问答对草稿列表" className="mt-4 max-h-[420px] space-y-2 overflow-y-auto pr-1">
           {drafts.map((item) => {
             const selected = item.title === selectedTitle
             return (
@@ -2606,15 +3344,15 @@ function CleanedView({
           })}
         </div>
         <div className="mt-4 rounded-md border border-slate-200 bg-slate-50 px-3 py-3 text-sm text-slate-600">
-          运营确认完成后，系统会在发布到 STG 时同步生成索引版本。
+          确认完成后点击生成索引，随后在索引版本查看 Parent / Chunks。
         </div>
-        {canPublishToStg ? (
-          <Button className="mt-4 w-full" onClick={onPublishToStg}>
-            生成索引并发布到 STG
+        {canGenerateIndex ? (
+          <Button className="mt-4 w-full" onClick={onGenerateIndex}>
+            生成索引
           </Button>
         ) : (
           <div className="mt-4 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-3 text-sm text-emerald-700">
-            索引会在发布到 STG 时同步生成。
+            索引已生成，可在索引版本查看 Parent / Chunks。
           </div>
         )}
       </aside>

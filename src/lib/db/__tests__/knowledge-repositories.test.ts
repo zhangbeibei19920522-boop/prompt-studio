@@ -25,6 +25,9 @@ interface KnowledgeRepositories {
   replaceKnowledgeParents: typeof import('@/lib/db/repositories/knowledge-versions').replaceKnowledgeParents
   replaceKnowledgeChunks: typeof import('@/lib/db/repositories/knowledge-versions').replaceKnowledgeChunks
   findKnowledgeVersionById: typeof import('@/lib/db/repositories/knowledge-versions').findKnowledgeVersionById
+  findKnowledgeVersionSummaryById: typeof import('@/lib/db/repositories/knowledge-versions').findKnowledgeVersionSummaryById
+  findKnowledgeParentsPageByVersionId: typeof import('@/lib/db/repositories/knowledge-versions').findKnowledgeParentsPageByVersionId
+  findKnowledgeChunksByParentId: typeof import('@/lib/db/repositories/knowledge-versions').findKnowledgeChunksByParentId
   createKnowledgeIndexVersion: typeof import('@/lib/db/repositories/knowledge-index-versions').createKnowledgeIndexVersion
   buildKnowledgeArtifactPaths: typeof import('@/lib/knowledge/storage').buildKnowledgeArtifactPaths
 }
@@ -365,6 +368,153 @@ describe('knowledge repositories', () => {
           }),
         ],
       })
+    } finally {
+      testContext.cleanup()
+    }
+  })
+
+  it('loads knowledge version details through paginated parent and parent-scoped chunk queries', async () => {
+    const testContext = await setupKnowledgeRepositoryTest()
+
+    try {
+      const knowledgeBase = testContext.repositories.createKnowledgeBase({
+        projectId: 'project-1',
+        name: 'Customer Support KB',
+      })
+      const paths = testContext.repositories.buildKnowledgeArtifactPaths({
+        projectId: 'project-1',
+        knowledgeBaseId: knowledgeBase.id,
+        knowledgeVersionId: 'kv-page',
+      })
+      const version = testContext.repositories.createKnowledgeVersion({
+        id: 'kv-page',
+        knowledgeBaseId: knowledgeBase.id,
+        taskId: null,
+        name: 'Paged Draft',
+        buildProfile: 'generic_customer_service',
+        sourceSummary: { sourceCount: 1 },
+        stageSummary: {
+          sourceCount: 1,
+          excludedCount: 0,
+          rawRecordCount: 2,
+          cleanedCount: 2,
+          includeCount: 2,
+          highRiskCount: 0,
+          conflictCount: 0,
+          pendingCount: 0,
+          blockedCount: 0,
+          approvedCount: 2,
+          parentCount: 2,
+          chunkCount: 2,
+          coverage: 100,
+          orphanCount: 0,
+          ambiguityCount: 0,
+          stageCounts: [],
+        },
+        coverageAudit: {
+          coverage: 100,
+          auditStatus: 'normal',
+          reasons: [],
+          orphanRecords: [],
+          ambiguityRecords: [],
+        },
+        qaPairCount: 2,
+        parentCount: 2,
+        chunkCount: 2,
+        pendingCount: 0,
+        blockedCount: 0,
+        parentsFilePath: paths.parentsFilePath,
+        chunksFilePath: paths.chunksFilePath,
+        manifestFilePath: paths.manifestFilePath,
+      })
+
+      testContext.repositories.replaceKnowledgeParents(version.id, [
+        {
+          id: 'parent-router',
+          question: 'How to reset the router password?',
+          answer: 'Hold Reset for 10 seconds.',
+          questionAliases: ['Reset router password'],
+          metadata: { intent: 'how_to' },
+          sourceFiles: ['router-guide.txt'],
+          sourceRecordIds: ['record-1'],
+          reviewStatus: 'approved',
+          recordKind: 'merge_ready_faq',
+          isHighRisk: false,
+          inheritedRiskReason: '',
+        },
+        {
+          id: 'parent-hdmi',
+          question: 'What is HDMI 1.4?',
+          answer: 'HDMI 1.4 supports ARC.',
+          questionAliases: [],
+          metadata: { subject: 'HDMI 1.4' },
+          sourceFiles: ['tv-guide.txt'],
+          sourceRecordIds: ['record-2'],
+          reviewStatus: 'approved',
+          recordKind: 'explicit_spreadsheet_faq',
+          isHighRisk: false,
+          inheritedRiskReason: '',
+        },
+      ])
+      testContext.repositories.replaceKnowledgeChunks(version.id, [
+        {
+          id: 'chunk-router',
+          parentId: 'parent-router',
+          chunkOrder: 1,
+          sectionTitle: 'Overview',
+          chunkText: 'Router reset chunk text.',
+          embeddingText: 'Question: How to reset the router password?\nAnswer: Router reset chunk text.',
+          chunkType: 'answer',
+          metadata: {},
+        },
+        {
+          id: 'chunk-hdmi',
+          parentId: 'parent-hdmi',
+          chunkOrder: 1,
+          sectionTitle: 'Overview',
+          chunkText: 'Only this chunk mentions audio return channel.',
+          embeddingText: 'Question: What is HDMI 1.4?\nAnswer: Only this chunk mentions audio return channel.',
+          chunkType: 'answer',
+          metadata: {},
+        },
+      ])
+
+      expect(testContext.repositories.findKnowledgeVersionSummaryById(version.id)).toMatchObject({
+        id: version.id,
+        parentCount: 2,
+        chunkCount: 2,
+      })
+      expect(testContext.repositories.findKnowledgeVersionSummaryById(version.id)).not.toHaveProperty('parents')
+      expect(testContext.repositories.findKnowledgeVersionSummaryById(version.id)).not.toHaveProperty('chunks')
+
+      expect(testContext.repositories.findKnowledgeParentsPageByVersionId(version.id, { page: 1, pageSize: 1 })).toMatchObject({
+        page: 1,
+        pageSize: 1,
+        total: 2,
+        items: [
+          expect.objectContaining({
+            id: expect.any(String),
+          }),
+        ],
+      })
+      expect(testContext.repositories.findKnowledgeParentsPageByVersionId(version.id, {
+        page: 1,
+        pageSize: 10,
+        query: 'audio return channel',
+      })).toMatchObject({
+        total: 1,
+        items: [
+          expect.objectContaining({
+            id: 'parent-hdmi',
+          }),
+        ],
+      })
+      expect(testContext.repositories.findKnowledgeChunksByParentId(version.id, 'parent-hdmi')).toEqual([
+        expect.objectContaining({
+          id: 'chunk-hdmi',
+          parentId: 'parent-hdmi',
+        }),
+      ])
     } finally {
       testContext.cleanup()
     }

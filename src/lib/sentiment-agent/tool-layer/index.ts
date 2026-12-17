@@ -53,6 +53,7 @@ function toRuntimeResult(
     groundedFacts: providerResult.groundedFacts,
     data: providerResult.data,
     evidence: providerResult.evidence,
+    conversationWindows: providerResult.conversationWindows,
     dataFreshness: providerResult.dataFreshness,
     limitations: providerResult.limitations ?? [],
     nextSuggestions: providerResult.nextSuggestions ?? [],
@@ -89,12 +90,12 @@ export function createSentimentToolLayer(input: CreateSentimentToolLayerInput): 
     },
     {
       name: "search_knowledge",
-      description: "Search SOP, compliance rules, process knowledge, and training material candidates.",
+      description: "Search SOP, compliance rules, process knowledge, and training material RuleCard candidates.",
       execute: (toolInput, context) => input.knowledgeEngine.searchKnowledge(toolInput, context),
     },
     {
       name: "analyze_knowledge_match",
-      description: "Match candidate knowledge to metric anomalies, cause explanations, and evidence snippets.",
+      description: "Match candidate RuleCards to conversation evidence, returning candidate windows and conservative ruleChecks.",
       execute: (toolInput, context) => input.knowledgeEngine.analyzeKnowledgeMatch(toolInput, context),
     },
     {

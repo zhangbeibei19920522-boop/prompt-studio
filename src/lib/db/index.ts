@@ -280,6 +280,8 @@ export function getDb(): Database.Database {
   ensureColumn(db, 'test_cases', 'expected_output_diagnostics', 'TEXT')
   ensureColumn(db, 'test_cases', 'expected_intent', 'TEXT')
   ensureColumn(db, 'test_cases', 'generation_metadata_json', 'TEXT')
+  ensureColumn(db, 'projects', 'customer_key', "TEXT NOT NULL DEFAULT ''")
+  ensureColumn(db, 'global_settings', 'customer_mappings_json', "TEXT NOT NULL DEFAULT '[]'")
 
   return db
 }

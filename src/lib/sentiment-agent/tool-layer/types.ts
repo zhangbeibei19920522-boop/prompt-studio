@@ -15,6 +15,7 @@ export interface ToolLayerProviderResult {
   /** Optional grounded facts; see RuntimeToolResult.groundedFacts. */
   groundedFacts?: GroundedFact[]
   evidence?: unknown[]
+  conversationWindows?: unknown[]
   dataFreshness?: DataFreshnessSummary
   limitations?: string[]
   nextSuggestions?: string[]
@@ -27,7 +28,7 @@ export interface ToolLayerProviderResult {
 
 export type ToolLayerInput = Record<string, unknown>
 
-export interface ToolLayerProviderContext extends RuntimeToolContext {}
+export type ToolLayerProviderContext = RuntimeToolContext
 
 export interface DataMetricsStoreProvider {
   queryMetrics(input: ToolLayerInput, context: ToolLayerProviderContext): Promise<ToolLayerProviderResult>

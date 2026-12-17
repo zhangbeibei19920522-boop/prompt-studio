@@ -395,6 +395,94 @@ describe('rag retriever', () => {
     )
   })
 
+  it('reads flattened scoped answer matrix parent and chunk fields', () => {
+    const result = searchIndexIngest({
+      query: 'Can it play Dolby Vision?',
+      ingest: {
+        parents: [
+          {
+            doc_id: 'parent_001',
+            question_raw: 'Does this TV support Dolby Vision?',
+            question_clean: 'Does this TV support Dolby Vision?',
+            question_normalized: 'doesthistvsupportdolbyvision',
+            question_signature: 'does this tv support dolby vision',
+            question_aliases: ['Can it play Dolby Vision?', 'Is Dolby Vision available?'],
+            question_alias_signatures: ['can it play dolby vision', 'is dolby vision available'],
+            answer_raw: 'The 65M550KU supports Dolby Vision.',
+            answer_clean: 'The 65M550KU supports Dolby Vision.',
+            scope_terms: ['product_model:65m550ku'],
+            scope_text: 'Applicable product model: 65M550KU',
+            source_parent_questions: [
+              'Does this TV support Dolby Vision?',
+              'Can it play Dolby Vision?',
+              'Is Dolby Vision available?',
+            ],
+            record_kind: 'explicit_spreadsheet_faq',
+            is_exact_faq: true,
+            metadata: {
+              scope: { productModel: ['65M550KU'] },
+              scopeSignature: 'productModel=65M550KU',
+            },
+          },
+        ],
+        chunks: [
+          {
+            chunk_id: 'chunk_001',
+            parent_id: 'parent_001',
+            chunk_order: 1,
+            question_raw: 'Does this TV support Dolby Vision?',
+            question_clean: 'Does this TV support Dolby Vision?',
+            question_normalized: 'doesthistvsupportdolbyvision',
+            question_signature: 'does this tv support dolby vision',
+            question_aliases: ['Can it play Dolby Vision?', 'Is Dolby Vision available?'],
+            question_alias_signatures: ['can it play dolby vision', 'is dolby vision available'],
+            chunk_text: 'The 65M550KU supports Dolby Vision.',
+            embedding_text: [
+              'Question: Does this TV support Dolby Vision?',
+              'Aliases: Can it play Dolby Vision?; Is Dolby Vision available?',
+              'Scope: product_model:65m550ku',
+              'Answer: The 65M550KU supports Dolby Vision.',
+            ].join('\n'),
+            chunk_type: 'answer',
+            section_title: 'Overview',
+            scope_terms: ['product_model:65m550ku'],
+            scope_text: 'Applicable product model: 65M550KU',
+            source_parent_questions: [
+              'Does this TV support Dolby Vision?',
+              'Can it play Dolby Vision?',
+              'Is Dolby Vision available?',
+            ],
+            record_kind: 'explicit_spreadsheet_faq',
+            is_exact_faq: true,
+          },
+        ],
+      },
+      topK: 1,
+      bm25Enabled: false,
+    })
+
+    expect(result.results[0]).toEqual(
+      expect.objectContaining({
+        docId: 'parent_001',
+        question: 'Does this TV support Dolby Vision?',
+        answerPreview: 'The 65M550KU supports Dolby Vision.',
+        matchLane: 'exact_alias',
+        exactMatchScore: 2,
+        metadata: expect.objectContaining({
+          scope_terms: ['product_model:65m550ku'],
+          scope_text: 'Applicable product model: 65M550KU',
+          is_exact_faq: true,
+        }),
+      }),
+    )
+    expect(result.results[0]?.matchedChunks[0]).toEqual(
+      expect.objectContaining({
+        chunkId: 'chunk_001',
+        sectionTitle: 'Overview',
+      }),
+    )
+  })
+
   it('can search with a precomputed query vector', () => {
     const result = searchIndexIngest({
       query: '怎么连接 wifi',

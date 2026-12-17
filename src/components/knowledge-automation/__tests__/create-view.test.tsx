@@ -95,6 +95,42 @@ describe("CreateView", () => {
     expect(html).toContain("productModel")
   })
 
+  it("renders only the no-mapping option when no scoped customer mappings are available", () => {
+    const html = renderToStaticMarkup(
+      <CreateView
+        customer={{
+          id: "acme",
+          name: "客服项目",
+          hasKnowledgeBase: true,
+          knowledgeBaseName: "客服项目 知识库",
+          currentVersion: "当前版本",
+        }}
+        sourceDocuments={[{ id: "doc-1", name: "Cdmtv Model Spec.xlsx", type: "xlsx" }]}
+        scopeMappings={[]}
+        onBack={() => undefined}
+        onSubmit={() => undefined}
+      />
+    )
+
+    expect(html).toContain("映射表")
+    expect(html).toContain("不使用映射表")
+    expect(html).not.toContain("TV 型号平台映射")
+    expect(html).not.toContain("mapping-tv-v1")
+  })
+
+  it("clears the selected mapping when the scoped mapping list changes", () => {
+    const source = fs.readFileSync(
+      path.join(process.cwd(), "src/components/knowledge-automation/create-view.tsx"),
+      "utf8"
+    )
+
+    expect(source).toContain("selectedMappingId")
+    expect(source).toContain("effectiveSelectedMappingId")
+    expect(source).toContain("scopeMappings.some")
+    expect(source).toContain("value={effectiveSelectedMappingId}")
+    expect(source).toContain("mappingId: effectiveSelectedMappingId || null")
+  })
+
   it("keeps manual supplement and repair interactions while hiding version selection for full rebuild", () => {
     const source = fs.readFileSync(
       path.join(process.cwd(), "src/components/knowledge-automation/create-view.tsx"),

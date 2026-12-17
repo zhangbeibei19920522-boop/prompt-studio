@@ -9,6 +9,7 @@ interface ProjectRow {
   business_description: string
   business_goal: string
   business_background: string
+  customer_key: string
   created_at: string
   updated_at: string
 }
@@ -21,6 +22,7 @@ function mapRowToProject(row: ProjectRow): Project {
     businessDescription: row.business_description,
     businessGoal: row.business_goal,
     businessBackground: row.business_background,
+    customerKey: row.customer_key ?? '',
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }
@@ -39,15 +41,15 @@ export function findProjectById(id: string): Project | null {
 }
 
 export function createProject(
-  data: Omit<Project, 'id' | 'createdAt' | 'updatedAt'>
+  data: Omit<Project, 'id' | 'createdAt' | 'updatedAt' | 'customerKey'> & { customerKey?: string }
 ): Project {
   const db = getDb()
   const id = nanoid()
   const now = new Date().toISOString()
 
   db.prepare(`
-    INSERT INTO projects (id, name, description, business_description, business_goal, business_background, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO projects (id, name, description, business_description, business_goal, business_background, customer_key, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     data.name,
@@ -55,6 +57,7 @@ export function createProject(
     data.businessDescription,
     data.businessGoal,
     data.businessBackground,
+    data.customerKey ?? '',
     now,
     now
   )
@@ -66,6 +69,7 @@ export function createProject(
     businessDescription: data.businessDescription,
     businessGoal: data.businessGoal,
     businessBackground: data.businessBackground,
+    customerKey: data.customerKey ?? '',
     createdAt: now,
     updatedAt: now,
   }
@@ -102,6 +106,10 @@ export function updateProject(
   if (data.businessBackground !== undefined) {
     fields.push('business_background = ?')
     values.push(data.businessBackground)
+  }
+  if (data.customerKey !== undefined) {
+    fields.push('customer_key = ?')
+    values.push(data.customerKey)
   }
 
   values.push(id)

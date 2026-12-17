@@ -99,6 +99,79 @@ describe('knowledge builder', () => {
     ])
   })
 
+  it('keeps large manifest stage artifacts lightweight while preserving stage counts', () => {
+    const longAnswer = 'Use this answer for the published FAQ. '.repeat(80)
+    const artifacts = buildKnowledgeArtifacts({
+      projectName: 'Project 1',
+      profileKey: 'generic_customer_service',
+      sourceDocuments: [
+        {
+          id: 'doc-large-answer',
+          name: 'large-answer.txt',
+          type: 'txt',
+          content: `Q: How do I update HDMI settings?\nA: ${longAnswer}`,
+        },
+      ],
+    })
+
+    expect(artifacts.manifest.stageArtifactCounts).toEqual(
+      expect.objectContaining({
+        rawRecords: 1,
+        promotedRecords: 1,
+        parents: 1,
+      }),
+    )
+    expect(artifacts.manifest.stageArtifacts.rawRecords[0]).toEqual(
+      expect.not.objectContaining({
+        answer: longAnswer,
+      }),
+    )
+    expect(artifacts.manifest.stageArtifacts.promotedRecords[0]).toEqual(
+      expect.not.objectContaining({
+        answer: longAnswer,
+      }),
+    )
+    expect(artifacts.manifest.stageArtifacts.parents[0]).toEqual(
+      expect.not.objectContaining({
+        answer: longAnswer,
+        metadata: expect.objectContaining({ answer: longAnswer }),
+      }),
+    )
+  })
+
+  it('splits long dirty answers into retrieval chunks with local context', () => {
+    const artifacts = buildKnowledgeArtifacts({
+      projectName: 'Project 1',
+      profileKey: 'generic_customer_service',
+      sourceDocuments: [
+        {
+          id: 'doc-hdmi-1',
+          name: 'hdmi-faq.txt',
+          type: 'txt',
+          content: [
+            'Q: What is HDMI 1.4?',
+            'A: HDMI 1.4:',
+            '* Support for increased resolutions up to 3840 x 2160p at 25/30Hz and 4096 x 2160p at 24Hz, with notes that vary by model and input source.',
+            '* Support for the audio return channel ARC, allowing the TV to send audio from an HDMI connection to an AV receiver or soundbar without a separate audio cable.',
+            '* Support for 3D video formats used by compatible sources, including frame packing and side-by-side modes when the connected player and content support them.',
+            '* Support for Ethernet channel behavior on compatible devices, depending on the source device, cable, and TV model configuration.',
+          ].join('\n'),
+        },
+      ],
+    })
+
+    expect(artifacts.chunks.length).toBeGreaterThan(1)
+    expect(artifacts.chunks[0]?.chunk_text).toContain('HDMI 1.4')
+    expect(artifacts.chunks[0]?.chunk_text).not.toBe('HDMI 1.')
+    expect(artifacts.chunks[1]).toEqual(
+      expect.objectContaining({
+        context_text: expect.stringContaining('HDMI 1.4'),
+        embedding_text: expect.stringContaining('\nAnswer: '),
+      }),
+    )
+    expect(artifacts.chunks[1]?.embedding_text).not.toContain('\nContext: ')
+  })
+
   it('promotes composite policy sections into separate stage-6 faq records when headings are present', () => {
     const artifacts = buildKnowledgeArtifacts({
       projectName: 'Project 1',
@@ -202,7 +275,7 @@ describe('knowledge builder', () => {
         expect.objectContaining({
           parent_id: expect.any(String),
           chunk_text: expect.stringContaining('Reset'),
-          embedding_text: expect.stringContaining('主问题：'),
+          embedding_text: expect.stringContaining('Question:'),
         }),
       ]),
     )
@@ -228,6 +301,9 @@ describe('knowledge builder', () => {
     expect(artifacts.manifest.highRiskRecords).toEqual([
       expect.objectContaining({
         question: 'gift card policy',
+        answer: 'Gift card refunds require manager approval and compliance review.',
+        answerPreview: 'Gift card refunds require manager approval and compliance review.',
+        reason: 'Matched high-risk keywords: compliance, gift card',
       }),
     ])
     expect(artifacts.manifest.pendingRecords).toEqual([])
@@ -366,6 +442,7 @@ describe('knowledge builder', () => {
         }),
       }),
     )
+    expect(rokuParent?.source_record_ids).toEqual(['doc-matrix-1:sheet:CDMTV Top Question:2'])
 
     const rokuChunk = artifacts.chunks.find((chunk) => chunk.parent_id === rokuParent?.id)
     expect(rokuChunk?.metadata).toEqual(
@@ -376,7 +453,894 @@ describe('knowledge builder', () => {
         scopeSignature: 'platform=Roku TV',
       }),
     )
-    expect(rokuChunk?.embedding_text).toContain('适用范围：platform=Roku TV')
+    expect(rokuChunk?.embedding_text).toContain('Scope: Applicable platform: Roku TV')
+  })
+
+  it('extracts alternative sayings as aliases from regular FAQ tables', () => {
+    const artifacts = buildKnowledgeArtifacts({
+      projectName: 'Project 1',
+      profileKey: 'generic_customer_service',
+      sourceDocuments: [
+        {
+          id: 'doc-faq-alias-1',
+          name: 'CdmtoshibaQnADataset_4 27.xlsx',
+          type: 'xlsx',
+          content: [
+            'Sheet: Generic',
+            'Question | Alternative Saying | Answer',
+            'Does this TV support Dolby Vision? | Can it play Dolby Vision?\\nIs Dolby Vision available? | Please check product specifications.',
+          ].join('\n'),
+        },
+      ],
+    })
+
+    expect(artifacts.parents).toHaveLength(1)
+    expect(artifacts.parents[0]).toEqual(
+      expect.objectContaining({
+        question_aliases: ['Can it play Dolby Vision?', 'Is Dolby Vision available?'],
+        question_alias_signatures: ['can it play dolby vision', 'is dolby vision available'],
+        source_parent_questions: [
+          'Does this TV support Dolby Vision?',
+          'Can it play Dolby Vision?',
+          'Is Dolby Vision available?',
+        ],
+        metadata: expect.objectContaining({
+          sheetName: 'Generic',
+          rowIndex: 2,
+          answerColumn: 'Answer',
+          answerColumnIndex: 3,
+        }),
+      }),
+    )
+    const answerChunk = artifacts.chunks.find((chunk) => chunk.chunk_type === 'answer')
+    const questionChunk = artifacts.chunks.find((chunk) => chunk.chunk_type === 'question')
+
+    expect(answerChunk?.question_aliases).toEqual(['Can it play Dolby Vision?', 'Is Dolby Vision available?'])
+    expect(answerChunk?.embedding_text).toBe(
+      [
+        'Question: Does this TV support Dolby Vision?',
+        'Aliases: Can it play Dolby Vision? | Is Dolby Vision available?',
+        'Answer: Please check product specifications.',
+      ].join('\n'),
+    )
+    expect(answerChunk?.embedding_text).not.toContain('Strong phrases:')
+    expect(questionChunk).toEqual(
+      expect.objectContaining({
+        chunk_type: 'question',
+        chunk_order: 0,
+        section_title: 'Question',
+        chunk_text: 'Does this TV support Dolby Vision?',
+        embedding_text: [
+          'Question: Does this TV support Dolby Vision?',
+          'Aliases: Can it play Dolby Vision? | Is Dolby Vision available?',
+          'Answer: Please check product specifications.',
+        ].join('\n'),
+        question_aliases: ['Can it play Dolby Vision?', 'Is Dolby Vision available?'],
+      }),
+    )
+  })
+
+  it('emits v3.13.1 retrieval fields on every chunk while keeping the existing chunk size strategy', () => {
+    const artifacts = buildKnowledgeArtifacts({
+      projectName: 'Project 1',
+      profileKey: 'generic_customer_service',
+      sourceDocuments: [
+        {
+          id: 'doc-v313-chunks',
+          name: 'Cdmtv rag data.xlsx',
+          type: 'xlsx',
+          content: [
+            'Sheet: Generic',
+            'Question | Alternative Saying | Answer',
+            'Does this TV support Dolby Vision? | Can it play Dolby Vision?\\nIs Dolby Vision available? | Please check product specifications.',
+          ].join('\n'),
+        },
+      ],
+    })
+
+    const chunks = artifacts.chunks.filter((chunk) => chunk.parent_id === artifacts.parents[0]?.doc_id)
+    expect(chunks.map((chunk) => [chunk.chunk_type, chunk.chunk_order])).toEqual([
+      ['question', 0],
+      ['answer', 1],
+    ])
+
+    for (const chunk of chunks) {
+      expect(chunk.answer_preview).toBe('Please check product specifications.')
+      expect(chunk.tokenized_text).toContain('Does this TV support Dolby Vision?')
+      expect(chunk.tokenized_text).toContain('Can it play Dolby Vision?')
+      expect(chunk.tokenized_text).toContain('Please check product specifications.')
+      expect(chunk.embedding_text).toBe(
+        [
+          'Question: Does this TV support Dolby Vision?',
+          'Aliases: Can it play Dolby Vision? | Is Dolby Vision available?',
+          'Answer: Please check product specifications.',
+        ].join('\n'),
+      )
+    }
+  })
+
+  it('converges intent and answer_type to the v3.13.1 delivery enums', () => {
+    const artifacts = buildKnowledgeArtifacts({
+      projectName: 'Project 1',
+      profileKey: 'generic_customer_service',
+      sourceDocuments: [
+        {
+          id: 'doc-v313-enums',
+          name: 'Cdmtv rag data.xlsx',
+          type: 'xlsx',
+          content: [
+            'Sheet: Generic',
+            'Question | Answer',
+            'Does this TV support Dolby Vision? | Yes, this TV supports Dolby Vision.',
+            'What is the Wall mount screw size? | The wall mount screw size is VESA 600 x 400.',
+          ].join('\n'),
+        },
+      ],
+    })
+
+    const supportParent = artifacts.parents.find((parent) => parent.question_clean === 'Does this TV support Dolby Vision?')
+    const specParent = artifacts.parents.find((parent) => parent.question_clean === 'What is the Wall mount screw size?')
+
+    expect(supportParent).toEqual(expect.objectContaining({ intent: 'feature', answer_type: 'yes_no' }))
+    expect(supportParent?.metadata).toEqual(expect.objectContaining({ intent: 'feature', answer_type: 'yes_no' }))
+    expect(specParent).toEqual(expect.objectContaining({ intent: 'spec', answer_type: 'spec_value' }))
+    expect(specParent?.metadata).toEqual(expect.objectContaining({ intent: 'spec', answer_type: 'spec_value' }))
+  })
+
+  it('keeps parent doc_id stable across full rebuilds of the same source data', () => {
+    const input = {
+      projectName: 'Project 1',
+      profileKey: 'generic_customer_service',
+      sourceDocuments: [
+        {
+          id: 'doc-stable-id',
+          name: 'Cdmtv rag data.xlsx',
+          type: 'xlsx',
+          content: [
+            'Sheet: model - 65M550KU',
+            'Question | Alternative Saying | Answer',
+            'Does this TV support Dolby Vision? | Can it play Dolby Vision? | The 65M550KU supports Dolby Vision.',
+          ].join('\n'),
+        },
+      ],
+    } as const
+
+    const first = buildKnowledgeArtifacts(input)
+    const second = buildKnowledgeArtifacts(input)
+
+    expect(first.parents[0]?.doc_id).toBe(second.parents[0]?.doc_id)
+    expect(first.parents[0]?.id).toBe(first.parents[0]?.doc_id)
+    expect(first.chunks.every((chunk) => chunk.parent_id === first.parents[0]?.doc_id)).toBe(true)
+    expect(second.chunks.every((chunk) => chunk.parent_id === second.parents[0]?.doc_id)).toBe(true)
+  })
+
+  it('keeps aliases on sheet-scoped FAQ records', () => {
+    const artifacts = buildKnowledgeArtifacts({
+      projectName: 'Project 1',
+      profileKey: 'generic_customer_service',
+      sourceDocuments: [
+        {
+          id: 'doc-sheet-scoped-alias-1',
+          name: 'CdmtoshibaQnADataset_4 27.xlsx',
+          type: 'xlsx',
+          content: [
+            'Sheet: model - 65M550KU',
+            'Question | Alternative Saying | Answer',
+            'Does this TV support Dolby Vision? | Can it play Dolby Vision? | The 65M550KU supports Dolby Vision.',
+          ].join('\n'),
+        },
+      ],
+    })
+
+    expect(artifacts.parents).toHaveLength(1)
+    expect(artifacts.parents[0]).toEqual(
+      expect.objectContaining({
+        question_aliases: ['Can it play Dolby Vision?'],
+        scope_terms: ['product_model:65m550ku'],
+        metadata: expect.objectContaining({
+          sheetLayout: 'sheet_scoped_faq',
+          scopeSignature: 'productModel=65M550KU',
+        }),
+      }),
+    )
+  })
+
+  it('recognizes platform-scoped FAQ sheets and keeps aliases', () => {
+    const artifacts = buildKnowledgeArtifacts({
+      projectName: 'Project 1',
+      profileKey: 'generic_customer_service',
+      sourceDocuments: [
+        {
+          id: 'doc-platform-sheet-alias-1',
+          name: 'CdmtoshibaQnADataset_4 27.xlsx',
+          type: 'xlsx',
+          content: [
+            'Sheet: platform - Fire TV',
+            'Question | Alternative Saying | Answer',
+            'How do I install apps? | Add apps on Fire TV | Open the Appstore on Fire TV.',
+          ].join('\n'),
+        },
+      ],
+    })
+
+    expect(artifacts.parents).toHaveLength(1)
+    expect(artifacts.parents[0]).toEqual(
+      expect.objectContaining({
+        question_aliases: ['Add apps on Fire TV'],
+        scope_terms: ['platform:fire_tv'],
+        scope_text: 'Applicable platform: Fire TV',
+        metadata: expect.objectContaining({
+          sheetLayout: 'sheet_scoped_faq',
+          scope: { platform: ['Fire TV'] },
+          scopeSignature: 'platform=Fire TV',
+        }),
+      }),
+    )
+  })
+
+  it('extracts scoped answer matrix records with flattened ingest fields and aliases', () => {
+    const artifacts = buildKnowledgeArtifacts({
+      projectName: 'Project 1',
+      profileKey: 'generic_customer_service',
+      sourceDocuments: [
+        {
+          id: 'doc-scoped-matrix-1',
+          name: 'CdmtoshibaQnADataset_4 27.xlsx',
+          type: 'xlsx',
+          content: [
+            'Sheet: FAQ',
+            'Question | Alternative Saying | defalut | 65M550KU | 32V35KU',
+            'Does this TV support Dolby Vision? | Can it play Dolby Vision?\\nIs Dolby Vision available? | Please check product specifications. | The 65M550KU supports Dolby Vision. |',
+          ].join('\n'),
+        },
+      ],
+    })
+
+    expect(artifacts.parents).toHaveLength(1)
+    const parent = artifacts.parents[0]
+    expect(parent).toEqual(
+      expect.objectContaining({
+        doc_id: parent?.id,
+        question_raw: 'Does this TV support Dolby Vision?',
+        question_clean: 'Does this TV support Dolby Vision?',
+        question_normalized: 'doesthistvsupportdolbyvision',
+        question_signature: 'does this tv support dolby vision',
+        question_strong_phrases: [
+          'support Dolby Vision',
+          'play Dolby Vision',
+          'Dolby Vision available',
+        ],
+        question_strong_phrase_signatures: [
+          'supportdolbyvision',
+          'playdolbyvision',
+          'dolbyvisionavailable',
+        ],
+        question_aliases: ['Can it play Dolby Vision?', 'Is Dolby Vision available?'],
+        question_alias_signatures: ['can it play dolby vision', 'is dolby vision available'],
+        answer_raw: 'The 65M550KU supports Dolby Vision.',
+        answer_clean: 'The 65M550KU supports Dolby Vision.',
+        scope_terms: ['product_model:65m550ku'],
+        scope_text: 'Applicable product model: 65M550KU',
+        intent: parent?.metadata.intent,
+        subject: parent?.metadata.subject,
+        device: parent?.metadata.device,
+        domain: parent?.metadata.domain,
+        answer_type: 'yes_no',
+        answer_type_source: 'rule',
+        answer_type_confidence: 0.95,
+        answer_type_reason: 'primary_question_pattern:yes_no',
+        answer_type_review_required: false,
+        source_parent_questions: [
+          'Does this TV support Dolby Vision?',
+          'Can it play Dolby Vision?',
+          'Is Dolby Vision available?',
+        ],
+        source_files: ['CdmtoshibaQnADataset_4 27.xlsx'],
+        source_record_ids: ['doc-scoped-matrix-1:sheet:FAQ:2:65M550KU'],
+        record_kind: 'explicit_spreadsheet_faq',
+        is_exact_faq: true,
+        review_status: 'approved',
+        metadata: expect.objectContaining({
+          sheetLayout: 'scoped_answer_matrix',
+          variantLabel: '65M550KU',
+          answerColumn: '65M550KU',
+          answerColumnIndex: 4,
+          answerSource: 'scope_column',
+          scope: { productModel: ['65M550KU'] },
+          scopeSignature: 'productModel=65M550KU',
+          defaultAnswerPreview: 'Please check product specifications.',
+          answer_type: 'yes_no',
+          answer_type_source: 'rule',
+          answer_type_confidence: 0.95,
+          answer_type_reason: 'primary_question_pattern:yes_no',
+          answer_type_review_required: false,
+          question_strong_phrases: [
+            'support Dolby Vision',
+            'play Dolby Vision',
+            'Dolby Vision available',
+          ],
+          questionStrongPhrases: [
+            'support Dolby Vision',
+            'play Dolby Vision',
+            'Dolby Vision available',
+          ],
+          question_strong_phrase_signatures: [
+            'supportdolbyvision',
+            'playdolbyvision',
+            'dolbyvisionavailable',
+          ],
+          questionStrongPhraseSignatures: [
+            'supportdolbyvision',
+            'playdolbyvision',
+            'dolbyvisionavailable',
+          ],
+        }),
+      }),
+    )
+    expect(parent).not.toHaveProperty('product_model')
+
+    const chunk = artifacts.chunks.find((item) => item.parent_id === parent?.id && item.chunk_type === 'answer')
+    const questionChunk = artifacts.chunks.find((item) => item.parent_id === parent?.id && item.chunk_type === 'question')
+    expect(chunk).toEqual(
+      expect.objectContaining({
+        chunk_id: chunk?.id,
+        doc_id: parent?.id,
+        parent_id: parent?.id,
+        chunk_order: 1,
+        question_raw: 'Does this TV support Dolby Vision?',
+        question_clean: 'Does this TV support Dolby Vision?',
+        question_normalized: 'doesthistvsupportdolbyvision',
+        question_signature: 'does this tv support dolby vision',
+        question_strong_phrases: [
+          'support Dolby Vision',
+          'play Dolby Vision',
+          'Dolby Vision available',
+        ],
+        question_strong_phrase_signatures: [
+          'supportdolbyvision',
+          'playdolbyvision',
+          'dolbyvisionavailable',
+        ],
+        question_aliases: ['Can it play Dolby Vision?', 'Is Dolby Vision available?'],
+        question_alias_signatures: ['can it play dolby vision', 'is dolby vision available'],
+        chunk_type: 'answer',
+        section_title: 'Overview',
+        chunk_text: 'The 65M550KU supports Dolby Vision.',
+        scope_terms: ['product_model:65m550ku'],
+        scope_text: 'Applicable product model: 65M550KU',
+        intent: parent?.metadata.intent,
+        subject: parent?.metadata.subject,
+        device: parent?.metadata.device,
+        domain: parent?.metadata.domain,
+        answer_type: 'yes_no',
+        answer_type_source: 'rule',
+        answer_type_confidence: 0.95,
+        answer_type_reason: 'primary_question_pattern:yes_no',
+        answer_type_review_required: false,
+        source_files: ['CdmtoshibaQnADataset_4 27.xlsx'],
+        source_record_ids: ['doc-scoped-matrix-1:sheet:FAQ:2:65M550KU'],
+        source_parent_questions: [
+          'Does this TV support Dolby Vision?',
+          'Can it play Dolby Vision?',
+          'Is Dolby Vision available?',
+        ],
+        record_kind: 'explicit_spreadsheet_faq',
+        is_exact_faq: true,
+      }),
+    )
+    expect(chunk).not.toHaveProperty('product_model')
+    expect(chunk?.embedding_text).toBe(
+      [
+        'Question: Does this TV support Dolby Vision?',
+        'Aliases: Can it play Dolby Vision? | Is Dolby Vision available?',
+        'Scope: Applicable product model: 65M550KU',
+        'Answer: The 65M550KU supports Dolby Vision.',
+      ].join('\n'),
+    )
+    expect(chunk?.embedding_text).not.toContain('Strong phrases:')
+    expect(questionChunk).toEqual(
+      expect.objectContaining({
+        chunk_type: 'question',
+        chunk_order: 0,
+        section_title: 'Question',
+        chunk_text: 'Does this TV support Dolby Vision?',
+        embedding_text: [
+          'Question: Does this TV support Dolby Vision?',
+          'Aliases: Can it play Dolby Vision? | Is Dolby Vision available?',
+          'Scope: Applicable product model: 65M550KU',
+          'Answer: The 65M550KU supports Dolby Vision.',
+        ].join('\n'),
+        question_aliases: ['Can it play Dolby Vision?', 'Is Dolby Vision available?'],
+        question_strong_phrases: [
+          'support Dolby Vision',
+          'play Dolby Vision',
+          'Dolby Vision available',
+        ],
+      }),
+    )
+    expect(chunk?.embedding_text).not.toContain('Answer type:')
+    expect(chunk?.metadata).toEqual(
+      expect.objectContaining({
+        answer_type: 'yes_no',
+        answer_type_source: 'rule',
+        answer_type_confidence: 0.95,
+        answer_type_reason: 'primary_question_pattern:yes_no',
+        answer_type_review_required: false,
+        question_strong_phrases: [
+          'support Dolby Vision',
+          'play Dolby Vision',
+          'Dolby Vision available',
+        ],
+        questionStrongPhrases: [
+          'support Dolby Vision',
+          'play Dolby Vision',
+          'Dolby Vision available',
+        ],
+        question_strong_phrase_signatures: [
+          'supportdolbyvision',
+          'playdolbyvision',
+          'dolbyvisionavailable',
+        ],
+        questionStrongPhraseSignatures: [
+          'supportdolbyvision',
+          'playdolbyvision',
+          'dolbyvisionavailable',
+        ],
+      }),
+    )
+  })
+
+  it('emits one unscoped default-only record only when every scoped matrix answer is empty', () => {
+    const artifacts = buildKnowledgeArtifacts({
+      projectName: 'Project 1',
+      profileKey: 'generic_customer_service',
+      sourceDocuments: [
+        {
+          id: 'doc-scoped-matrix-default',
+          name: 'CdmtoshibaQnADataset_4 27.xlsx',
+          type: 'xlsx',
+          content: [
+            'Sheet: FAQ',
+            'Question | Alternative Saying | default | 65M550KU | 32V35KU',
+            'Does this TV support Dolby Vision? | Can it play Dolby Vision? | Please check product specifications. | |',
+          ].join('\n'),
+        },
+      ],
+    })
+
+    expect(artifacts.parents).toHaveLength(1)
+    expect(artifacts.parents[0]).toEqual(
+      expect.objectContaining({
+        answer_raw: 'Please check product specifications.',
+        answer_clean: 'Please check product specifications.',
+        scope_terms: [],
+        scope_text: '',
+        intent: artifacts.parents[0]?.metadata.intent,
+        subject: artifacts.parents[0]?.metadata.subject,
+        device: artifacts.parents[0]?.metadata.device,
+        domain: artifacts.parents[0]?.metadata.domain,
+        answer_type: 'yes_no',
+        answer_type_source: 'rule',
+        answer_type_confidence: 0.95,
+        answer_type_reason: 'primary_question_pattern:yes_no',
+        answer_type_review_required: false,
+        question_strong_phrases: ['support Dolby Vision', 'play Dolby Vision'],
+        question_strong_phrase_signatures: ['supportdolbyvision', 'playdolbyvision'],
+        source_record_ids: ['doc-scoped-matrix-default:sheet:FAQ:2:default'],
+        metadata: expect.objectContaining({
+          variantLabel: 'default',
+          answerColumn: 'default',
+          answerColumnIndex: 3,
+          answerSource: 'default_only',
+          scope: {},
+          scopeSignature: '',
+          answer_type: 'yes_no',
+          answer_type_source: 'rule',
+          answer_type_confidence: 0.95,
+          answer_type_reason: 'primary_question_pattern:yes_no',
+          answer_type_review_required: false,
+        }),
+      }),
+    )
+    const answerChunk = artifacts.chunks.find((chunk) => chunk.chunk_type === 'answer')
+    expect(answerChunk).toEqual(
+      expect.objectContaining({
+        doc_id: artifacts.parents[0]?.id,
+        parent_id: artifacts.parents[0]?.id,
+        chunk_text: 'Please check product specifications.',
+        scope_terms: [],
+        scope_text: '',
+        intent: artifacts.parents[0]?.metadata.intent,
+        subject: artifacts.parents[0]?.metadata.subject,
+        device: artifacts.parents[0]?.metadata.device,
+        domain: artifacts.parents[0]?.metadata.domain,
+        answer_type: 'yes_no',
+        answer_type_source: 'rule',
+        answer_type_confidence: 0.95,
+        answer_type_reason: 'primary_question_pattern:yes_no',
+        answer_type_review_required: false,
+        question_strong_phrases: ['support Dolby Vision', 'play Dolby Vision'],
+        question_strong_phrase_signatures: ['supportdolbyvision', 'playdolbyvision'],
+        source_record_ids: ['doc-scoped-matrix-default:sheet:FAQ:2:default'],
+      }),
+    )
+    expect(artifacts.chunks[0]?.embedding_text).not.toContain('Answer type:')
+    expect(artifacts.parents[0]).not.toHaveProperty('product_model')
+    expect(artifacts.chunks[0]).not.toHaveProperty('product_model')
+    expect(artifacts.chunks[0]?.embedding_text).not.toContain('Scope:')
+  })
+
+  it('adds chunk doc_id and typo variants for strong phrases without rewriting the source question', () => {
+    const artifacts = buildKnowledgeArtifacts({
+      projectName: 'Project 1',
+      profileKey: 'generic_customer_service',
+      sourceDocuments: [
+        {
+          id: 'doc-strong-phrase-typo',
+          name: 'toshiba2_data.matrix_123.cleaned.xlsx',
+          type: 'xlsx',
+          content: [
+            'Sheet: Matrix FAQ',
+            'Question | Alternative Saying | default | 65M550KU',
+            'Does this tv support multichannel lpcm pass though? | | Check technical specifications. | You can check the technical specifications of the 65M550KU for more details.',
+          ].join('\n'),
+        },
+      ],
+    })
+
+    expect(artifacts.parents).toHaveLength(1)
+    const parent = artifacts.parents[0]
+    const chunk = artifacts.chunks[0]
+
+    expect(parent?.question_clean).toBe('Does this tv support multichannel lpcm pass though?')
+    expect(parent?.question_aliases).toEqual([
+      'Does this tv support multichannel lpcm pass through?',
+    ])
+    expect(parent?.question_alias_signatures).toEqual([
+      'does this tv support multichannel lpcm pass through',
+    ])
+    expect(parent?.question_strong_phrases).toEqual([
+      'support multichannel lpcm pass though',
+      'support multichannel lpcm pass through',
+    ])
+    expect(parent?.question_strong_phrase_signatures).toEqual([
+      'supportmultichannellpcmpassthough',
+      'supportmultichannellpcmpassthrough',
+    ])
+    expect(chunk).toEqual(
+      expect.objectContaining({
+        doc_id: parent?.id,
+        parent_id: parent?.id,
+        question_clean: 'Does this tv support multichannel lpcm pass though?',
+        question_aliases: [
+          'Does this tv support multichannel lpcm pass through?',
+        ],
+        question_alias_signatures: [
+          'does this tv support multichannel lpcm pass through',
+        ],
+        question_strong_phrases: [
+          'support multichannel lpcm pass though',
+          'support multichannel lpcm pass through',
+        ],
+        question_strong_phrase_signatures: [
+          'supportmultichannellpcmpassthough',
+          'supportmultichannellpcmpassthrough',
+        ],
+      }),
+    )
+  })
+
+  it('uses source Answer Type as parent metadata instead of treating it as a scoped answer column', () => {
+    const artifacts = buildKnowledgeArtifacts({
+      projectName: 'Project 1',
+      profileKey: 'generic_customer_service',
+      sourceDocuments: [
+        {
+          id: 'doc-scoped-matrix-answer-type',
+          name: 'CdmtoshibaQnADataset_4 27.xlsx',
+          type: 'xlsx',
+          content: [
+            'Sheet: FAQ',
+            'Question | Alternative Saying | default | 65M550KU | Answer Type',
+            'How to adjust the Noise reduction | Change noise reduction level | Use Picture settings to adjust noise reduction. | Press Menu and adjust Noise Reduction. | procedure',
+          ].join('\n'),
+        },
+      ],
+    })
+
+    expect(artifacts.parents).toHaveLength(1)
+    expect(artifacts.parents[0]).toEqual(
+      expect.objectContaining({
+        answer_clean: 'Press Menu and adjust Noise Reduction.',
+        scope_terms: ['product_model:65m550ku'],
+        answer_type: 'procedure',
+        answer_type_source: 'manual',
+        answer_type_confidence: 1,
+        answer_type_reason: 'source_metadata:answer_type',
+        metadata: expect.objectContaining({
+          answerColumn: '65M550KU',
+          answerSource: 'scope_column',
+          answer_type: 'procedure',
+          answer_type_source: 'manual',
+          answer_type_confidence: 1,
+          answer_type_reason: 'source_metadata:answer_type',
+        }),
+      }),
+    )
+    expect(artifacts.chunks).toHaveLength(2)
+    expect(artifacts.chunks.find((chunk) => chunk.chunk_type === 'answer')).toEqual(
+      expect.objectContaining({
+        answer_type: 'procedure',
+        answer_type_source: 'manual',
+        answer_type_confidence: 1,
+        answer_type_reason: 'source_metadata:answer_type',
+      }),
+    )
+    expect(artifacts.chunks.find((chunk) => chunk.chunk_type === 'answer')?.embedding_text).not.toContain('Answer type:')
+  })
+
+  it('does not treat alias and default-only headers as matrix answer variants when no model columns exist', () => {
+    const artifacts = buildKnowledgeArtifacts({
+      projectName: 'Project 1',
+      profileKey: 'generic_customer_service',
+      sourceDocuments: [
+        {
+          id: 'doc-scoped-matrix-default-only',
+          name: 'CdmtoshibaQnADataset_4 27.xlsx',
+          type: 'xlsx',
+          content: [
+            'Sheet: FAQ',
+            'Question | Alternative Saying | default',
+            'Does this TV support Dolby Vision? | Can it play Dolby Vision? | Please check product specifications.',
+          ].join('\n'),
+        },
+      ],
+    })
+
+    expect(artifacts.parents).toHaveLength(1)
+    expect(artifacts.parents[0]).toEqual(
+      expect.objectContaining({
+        question_aliases: ['Can it play Dolby Vision?'],
+        answer_clean: 'Please check product specifications.',
+        scope_terms: [],
+        metadata: expect.objectContaining({
+          sheetLayout: 'scoped_answer_matrix',
+          answerSource: 'default_only',
+        }),
+      }),
+    )
+  })
+
+  it('emits scoped parents while flagging default answers that differ from scoped overrides', () => {
+    const artifacts = buildKnowledgeArtifacts({
+      projectName: 'Project 1',
+      profileKey: 'generic_customer_service',
+      sourceDocuments: [
+        {
+          id: 'doc-scoped-matrix-multi',
+          name: 'CdmtoshibaQnADataset_4 27.xlsx',
+          type: 'xlsx',
+          content: [
+            'Sheet: FAQ',
+            'Question | Alternative Saying | default | 65M550KU | 32V35KU',
+            'Does this TV support Dolby Vision? | Can it play Dolby Vision? | Please check product specifications. | 65M answer. | 32V answer.',
+          ].join('\n'),
+        },
+      ],
+    })
+
+    expect(artifacts.stageSummary.conflictCount).toBe(2)
+    expect(artifacts.parents).toHaveLength(2)
+    expect(artifacts.parents.map((parent) => parent.answer_clean).sort()).toEqual(['32V answer.', '65M answer.'])
+    expect(artifacts.parents.map((parent) => parent.metadata.scopeSignature).sort()).toEqual([
+      'productModel=32V35KU',
+      'productModel=65M550KU',
+    ])
+    expect(artifacts.parents.every((parent) => parent.metadata.answerSource === 'scope_column')).toBe(true)
+    expect(artifacts.parents.some((parent) => parent.answer_clean === 'Please check product specifications.')).toBe(false)
+    expect(artifacts.manifest.blockedRecords).toHaveLength(2)
+    expect(artifacts.manifest.stageArtifacts.conflictRecords).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          question: 'Does this TV support Dolby Vision?',
+          answer: 'Please check product specifications.',
+          blockedReason: 'Default answer differs from a scoped answer for the same matrix row',
+          metadata: expect.objectContaining({
+            answerSource: 'default_scope_conflict',
+            conflictingAnswerSource: 'scope_column',
+            conflictingAnswer: '65M answer.',
+            conflictingAnswerPreview: '65M answer.',
+            scopeSignature: 'productModel=65M550KU',
+          }),
+          sourceRecordIds: [
+            'doc-scoped-matrix-multi:sheet:FAQ:2:default',
+            'doc-scoped-matrix-multi:sheet:FAQ:2:65M550KU',
+          ],
+        }),
+        expect.objectContaining({
+          question: 'Does this TV support Dolby Vision?',
+          answer: 'Please check product specifications.',
+          blockedReason: 'Default answer differs from a scoped answer for the same matrix row',
+          metadata: expect.objectContaining({
+            answerSource: 'default_scope_conflict',
+            conflictingAnswerSource: 'scope_column',
+            conflictingAnswer: '32V answer.',
+            conflictingAnswerPreview: '32V answer.',
+            scopeSignature: 'productModel=32V35KU',
+          }),
+          sourceRecordIds: [
+            'doc-scoped-matrix-multi:sheet:FAQ:2:default',
+            'doc-scoped-matrix-multi:sheet:FAQ:2:32V35KU',
+          ],
+        }),
+      ]),
+    )
+  })
+
+  it('adds generic metadata to scoped answer matrix parents and chunks without treating metadata columns as answers', () => {
+    const artifacts = buildKnowledgeArtifacts({
+      projectName: 'Project 1',
+      profileKey: 'generic_customer_service',
+      sourceDocuments: [
+        {
+          id: 'doc-scoped-matrix-metadata',
+          name: 'CdmtoshibaQnADataset_4 27.xlsx',
+          type: 'xlsx',
+          content: [
+            'Sheet: FAQ',
+            'Question | Alternative Saying | default | 65M550KU | subject',
+            'What is HDMI 1.4? | Tell me about HDMI 1.4 | HDMI 1.4 is a connection standard. | The 65M550KU supports HDMI 1.4 features. | Source HDMI',
+          ].join('\n'),
+        },
+      ],
+    })
+
+    expect(artifacts.parents).toHaveLength(1)
+    expect(artifacts.parents[0]?.metadata).toEqual(
+      expect.objectContaining({
+        sheetLayout: 'scoped_answer_matrix',
+        intent: 'definition',
+        subject: 'Source HDMI',
+        domain: 'connectivity',
+        device: 'tv',
+        product_model: '65M550KU',
+        metadataSource: 'source',
+        answerSource: 'scope_column',
+        scopeSignature: 'productModel=65M550KU',
+      }),
+    )
+    expect(artifacts.parents[0]).toEqual(
+      expect.objectContaining({
+        intent: 'definition',
+        subject: 'Source HDMI',
+        domain: 'connectivity',
+        device: 'tv',
+      }),
+    )
+    expect(artifacts.parents[0]).not.toHaveProperty('product_model')
+    expect(artifacts.chunks[0]?.metadata).toEqual(
+      expect.objectContaining({
+        intent: 'definition',
+        subject: 'Source HDMI',
+        domain: 'connectivity',
+        product_model: '65M550KU',
+      }),
+    )
+    expect(artifacts.chunks[0]).toEqual(
+      expect.objectContaining({
+        intent: 'definition',
+        subject: 'Source HDMI',
+        domain: 'connectivity',
+        device: 'tv',
+      }),
+    )
+    expect(artifacts.chunks[0]).not.toHaveProperty('product_model')
+    expect(artifacts.chunks[0]?.embedding_text).toContain('Scope: Applicable product model: 65M550KU')
+  })
+
+  it('preserves source metadata columns on regular FAQ tables', () => {
+    const artifacts = buildKnowledgeArtifacts({
+      projectName: 'Project 1',
+      profileKey: 'generic_customer_service',
+      sourceDocuments: [
+        {
+          id: 'doc-faq-source-metadata',
+          name: 'source-metadata.xlsx',
+          type: 'xlsx',
+          content: [
+            'Sheet: FAQ',
+            'Question | Answer | intent | subject | domain | device',
+            'How do I connect HDMI ARC? | Use the HDMI ARC port and enable ARC in settings. | source_how_to | Source HDMI ARC | Source Domain | Source Device',
+          ].join('\n'),
+        },
+      ],
+    })
+
+    expect(artifacts.parents).toHaveLength(1)
+    expect(artifacts.parents[0]?.metadata).toEqual(
+      expect.objectContaining({
+        intent: 'how_to',
+        subject: 'Source HDMI ARC',
+        domain: 'Source Domain',
+        device: 'Source Device',
+        metadataSource: 'source',
+      }),
+    )
+    expect(artifacts.chunks[0]?.metadata).toEqual(
+      expect.objectContaining({
+        intent: 'how_to',
+        subject: 'Source HDMI ARC',
+        domain: 'Source Domain',
+        device: 'Source Device',
+      }),
+    )
+  })
+
+  it('blocks conflicting scoped matrix records for the same question and model scope', () => {
+    const longConflictAnswer = [
+      'HDMI 1.4 supports increased resolutions up to 3840 x 2160p at 25/30Hz and 4096 x 2160p at 24Hz.',
+      'It also supports the audio return channel, allowing the TV to send audio from an HDMI connection to an AV receiver or soundbar.',
+      'Therefore, the full support description must remain available in conflict review instead of stopping at a preview boundary.',
+    ].join(' ')
+    const artifacts = buildKnowledgeArtifacts({
+      projectName: 'Project 1',
+      profileKey: 'generic_customer_service',
+      sourceDocuments: [
+        {
+          id: 'doc-scoped-matrix-conflict',
+          name: 'CdmtoshibaQnADataset_4 27.xlsx',
+          type: 'xlsx',
+          content: [
+            'Sheet: FAQ',
+            'Question | Alternative Saying | default | 65M550KU',
+            'Does this TV support Dolby Vision? | Can it play Dolby Vision? | | 65M answer A.',
+            `Does this TV support Dolby Vision? | Is Dolby Vision available? | | ${longConflictAnswer}`,
+          ].join('\n'),
+        },
+      ],
+    })
+
+    expect(artifacts.stageSummary.conflictCount).toBe(1)
+    expect(artifacts.parents).toHaveLength(1)
+    expect(artifacts.parents[0]?.metadata.scopeSignature).toBe('productModel=65M550KU')
+    expect(artifacts.manifest.stageArtifacts.conflictRecords).toEqual([
+      expect.objectContaining({
+        answer: longConflictAnswer,
+        answerPreview: longConflictAnswer.slice(0, 240),
+        metadata: expect.objectContaining({
+          sheetLayout: 'scoped_answer_matrix',
+          scopeSignature: 'productModel=65M550KU',
+          answerSource: 'scope_column',
+        }),
+      }),
+    ])
+  })
+
+  it('keeps panel plus and minus button questions separate during merge', () => {
+    const artifacts = buildKnowledgeArtifacts({
+      projectName: 'Project 1',
+      profileKey: 'generic_customer_service',
+      sourceDocuments: [
+        {
+          id: 'doc-panel-buttons',
+          name: 'panel-buttons.xlsx',
+          type: 'xlsx',
+          content: [
+            'Sheet: Matrix FAQ',
+            'Question | Alternative Saying | default',
+            'Function of Channel + panel button | What does Channel + button do on the TV? | Moves the highlighted item up in the current menu.',
+            'Function of Channel – panel button | What does Channel – button do on the TV? | Moves the highlighted item down in the current menu.',
+          ].join('\n'),
+        },
+      ],
+    })
+
+    expect(artifacts.stageSummary.conflictCount).toBe(0)
+    expect(artifacts.parents).toHaveLength(2)
+    expect(artifacts.parents.map((parent) => parent.question_signature).sort()).toEqual([
+      'function of channel minus panel button',
+      'function of channel plus panel button',
+    ])
   })
 
   it('enriches sheet-scoped FAQ records with optional mapping scope', () => {
@@ -498,8 +1462,14 @@ describe('knowledge builder', () => {
         expect.objectContaining({
           question_clean: 'How do I adjust temperature?',
           answer: 'Press Fridge and Freezer buttons to set the temperature.',
+          scope_terms: ['product_category:refrigerator'],
+          scope_text: 'Applicable product category: Refrigerator',
           metadata: expect.objectContaining({
-            sheetLayout: 'faq_table',
+            sheetLayout: 'sheet_scoped_faq',
+            scope: {
+              productCategory: ['Refrigerator'],
+            },
+            scopeSignature: 'productCategory=Refrigerator',
           }),
         }),
       ]),

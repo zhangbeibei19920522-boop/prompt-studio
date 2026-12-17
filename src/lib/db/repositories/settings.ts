@@ -1,5 +1,5 @@
 import { getDb } from '@/lib/db'
-import type { GlobalSettings } from '@/types/database'
+import type { CustomerMapping, GlobalSettings, KnowledgeScopeMappingRecord } from '@/types/database'
 
 interface SettingsRow {
   id: string
@@ -10,6 +10,67 @@ interface SettingsRow {
   business_description: string
   business_goal: string
   business_background: string
+  customer_mappings_json: string
+}
+
+function parseJson<T>(value: string | null | undefined, fallback: T): T {
+  if (!value) return fallback
+  try {
+    return JSON.parse(value) as T
+  } catch {
+    return fallback
+  }
+}
+
+function normalizeStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  return [...new Set(value.map((item) => String(item).trim()).filter(Boolean))]
+}
+
+function normalizeMappingRecord(record: unknown, mappingId: string): KnowledgeScopeMappingRecord {
+  const data = record && typeof record === 'object' ? record as Record<string, unknown> : {}
+  const rawScope = data.scope && typeof data.scope === 'object' ? data.scope as Record<string, unknown> : {}
+  const scope = Object.fromEntries(
+    Object.entries(rawScope).flatMap(([key, values]) => {
+      const normalizedValues = normalizeStringArray(Array.isArray(values) ? values : [values])
+      return normalizedValues.length > 0 ? [[key, normalizedValues]] : []
+    }),
+  )
+
+  return {
+    id: data.id ? String(data.id) : undefined,
+    mappingId,
+    lookupKey: String(data.lookupKey ?? '').trim(),
+    scope,
+    raw: data.raw && typeof data.raw === 'object' ? data.raw as Record<string, unknown> : {},
+    createdAt: data.createdAt ? String(data.createdAt) : undefined,
+    updatedAt: data.updatedAt ? String(data.updatedAt) : undefined,
+  }
+}
+
+function normalizeCustomerMapping(mapping: unknown): CustomerMapping {
+  const data = mapping && typeof mapping === 'object' ? mapping as Record<string, unknown> : {}
+  const id = String(data.id ?? '').trim()
+  const records = Array.isArray(data.records)
+    ? data.records
+        .map((record) => normalizeMappingRecord(record, id))
+        .filter((record) => record.lookupKey && Object.keys(record.scope).length > 0)
+    : []
+
+  return {
+    id,
+    customerKey: String(data.customerKey ?? '').trim(),
+    name: String(data.name ?? '').trim(),
+    sourceFileName: String(data.sourceFileName ?? ''),
+    sourceFileHash: String(data.sourceFileHash ?? ''),
+    keyField: String(data.keyField ?? ''),
+    scopeFields: normalizeStringArray(data.scopeFields),
+    rowCount: typeof data.rowCount === 'number' ? data.rowCount : records.length,
+    diagnostics: Array.isArray(data.diagnostics) ? data.diagnostics as Array<Record<string, unknown>> : [],
+    records,
+    createdAt: String(data.createdAt ?? ''),
+    updatedAt: String(data.updatedAt ?? ''),
+  }
 }
 
 function mapRowToSettings(row: SettingsRow): GlobalSettings {
@@ -22,6 +83,9 @@ function mapRowToSettings(row: SettingsRow): GlobalSettings {
     businessDescription: row.business_description,
     businessGoal: row.business_goal,
     businessBackground: row.business_background,
+    customerMappings: parseJson<unknown[]>(row.customer_mappings_json, [])
+      .map(normalizeCustomerMapping)
+      .filter((mapping) => mapping.id && mapping.customerKey && mapping.name),
   }
 }
 
@@ -64,6 +128,10 @@ export function updateSettings(data: Partial<Omit<GlobalSettings, 'id'>>): Globa
   if (data.businessBackground !== undefined) {
     fields.push('business_background = ?')
     values.push(data.businessBackground)
+  }
+  if (data.customerMappings !== undefined) {
+    fields.push('customer_mappings_json = ?')
+    values.push(JSON.stringify(data.customerMappings))
   }
 
   if (fields.length > 0) {

@@ -104,9 +104,14 @@ export function resolveScope(rawInput: SemanticToolInput, context: PlannerRuntim
   const scopeExpression = stringValue(rawInput.scope_expression)
   const scopeAccount = accountFromScopeExpression(scopeExpression, context)
   const rawScope = scopeAccount ? { team: null, agent: null } : inferScopeTarget(scopeExpression)
-  const lastScope = context.threadContext?.lastScope
-  const reference = referencedEntity(rawInput, context)
+  const isReset = rawInput.topic_reset === true
+  const lastScope = isReset ? undefined : context.threadContext?.lastScope
+  const reference = isReset ? undefined : referencedEntity(rawInput, context)
   const referenceName = entityName(reference)
+
+  if (isReset) {
+    assumptions.push("LLM 标记 topic_reset=true，已丢弃上一轮的 team/agent 焦点，仅保留客户线 account。")
+  }
 
   let usedDefaultAccount = false
   let account = stringValue(filters.account)

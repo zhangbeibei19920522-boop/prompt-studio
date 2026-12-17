@@ -106,6 +106,18 @@ export interface SentimentMetricQuery {
   query_type?: string
   metrics?: string[]
   limit?: number
+  sort?: { metric: string; direction: "asc" | "desc" }
+  structured_filters?: {
+    agents?: string[]
+    exclude_agents?: string[]
+    teams?: string[]
+    exclude_teams?: string[]
+    sentiment?: ("positive" | "neutral" | "negative")[]
+    resolution_status?: ("resolved" | "unresolved" | "pending")[]
+    risk_tags?: string[]
+    thresholds?: { metric: string; op: "gt" | "gte" | "lt" | "lte" | "eq"; value: number }[]
+  }
+  query_overrides?: Record<string, number>
 }
 
 export interface SentimentConversationQuery {
@@ -138,11 +150,22 @@ export interface SentimentRawReportInput {
   fetchedAt?: string
 }
 
+export interface AgentComplianceLookupEntry {
+  agent: string
+  overallComplianceRate: number
+}
+
 export interface InMemorySentimentDataStore {
   ingestConversations(rows: RawSentimentConversation[], meta?: SentimentRawIngestMeta): void
   ingestDetails(rows: RawSentimentDetail[], meta?: SentimentRawIngestMeta): void
   ingestFrtReport(input: SentimentFrtReportInput): void
   ingestRawReport?(input: SentimentRawReportInput): void
+  /**
+   * Optional per-agent compliance values keyed by agent name, sourced from
+   * sentiment_rule_evaluations. When set, the agent ranking can sort/score by
+   * agent_overall_compliance_rate / agent_rule_compliance_rate.
+   */
+  setComplianceLookup?(entries: AgentComplianceLookupEntry[]): void
   queryMetrics(input: ToolLayerInput, context: ToolLayerProviderContext): Promise<ToolLayerProviderResult>
   queryConversations(input: ToolLayerInput, context: ToolLayerProviderContext): Promise<ToolLayerProviderResult>
   createProvider(): DataMetricsStoreProvider

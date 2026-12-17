@@ -1,6 +1,16 @@
 ---
 knowledge_id: privacy_identity_verification_before_disclosure
 category: compliance
+aliases:
+  - 身份核实
+  - 隐私验证
+  - 账户信息保护
+  - 敏感信息披露
+search_terms:
+  - identity verification
+  - privacy
+  - account disclosure
+  - protected information
 risk_tags:
   - privacy_risk
   - identity_verification

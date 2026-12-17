@@ -1,6 +1,18 @@
 ---
 knowledge_id: rapid_rapport_acknowledge_concern
 category: service_quality
+aliases:
+  - 情绪安抚
+  - 情绪承接
+  - 共情表达
+  - 投诉降温
+search_terms:
+  - empathy
+  - acknowledge concern
+  - acknowledgement
+  - rapport
+  - de-escalation
+  - policy explanation
 risk_tags:
   - lack_of_empathy
   - escalation_risk

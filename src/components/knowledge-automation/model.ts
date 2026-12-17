@@ -41,6 +41,20 @@ export function resolveEffectiveTaskState(task: KnowledgeBuildTask, versions: Kn
     : null
   const stageSummary = task.stageSummary ?? linkedVersion?.stageSummary ?? null
 
+  if (task.knowledgeIndexVersionId) {
+    return {
+      status: task.status === "failed" ? "failed" as const : "succeeded" as const,
+      currentStep: "index_generated",
+    }
+  }
+
+  if (task.currentStep === "result_review") {
+    return {
+      status: task.status === "failed" ? "failed" as const : "pending" as const,
+      currentStep: "result_review",
+    }
+  }
+
   if (linkedVersion?.status === "draft" && stageSummary) {
     if (stageSummary.highRiskCount > 0 || stageSummary.blockedCount > 0) {
       return {
@@ -59,14 +73,6 @@ export function resolveEffectiveTaskState(task: KnowledgeBuildTask, versions: Kn
     status: task.status,
     currentStep: task.currentStep,
   }
-}
-
-export interface KnowledgePushRecord {
-  action: "Push STG" | "Push Prod" | "回滚"
-  knowledgeVersionId: string
-  targetEnvironment: "STG" | "PROD"
-  operator: string
-  operatedAt: string
 }
 
 function pad(value: number): string {
@@ -152,6 +158,8 @@ function getKnowledgeTaskStageLabel(step: string): string {
       return "风险与确认"
     case "result_review":
       return "清洗结果确认"
+    case "index_generated":
+      return "索引已生成"
     case "completed":
       return "已完成"
     case "failed":
@@ -203,16 +211,4 @@ export function buildKnowledgeTaskRows(tasks: KnowledgeBuildTask[], versions: Kn
     isRunning: effective.status === "running",
     updatedAt: formatKnowledgeTimestamp(task.updatedAt),
   })})
-}
-
-export function buildKnowledgePushRecords(versions: KnowledgeVersion[]): KnowledgePushRecord[] {
-  return versions
-    .filter((version) => version.publishedAt && (version.status === "stg" || version.status === "prod"))
-    .map((version) => ({
-      action: version.status === "prod" ? "Push Prod" : "Push STG",
-      knowledgeVersionId: version.id,
-      targetEnvironment: version.status === "prod" ? "PROD" : "STG",
-      operator: "系统",
-      operatedAt: formatKnowledgeTimestamp(version.publishedAt),
-    }))
 }

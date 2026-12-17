@@ -1,6 +1,17 @@
 ---
 knowledge_id: first_response_acknowledgement
 category: service_quality
+aliases:
+  - 首响承接
+  - 等待安抚
+  - 响应慢安抚
+  - 下一步预期
+search_terms:
+  - first response
+  - acknowledgement
+  - waiting time
+  - delayed response
+  - expectation setting
 risk_tags:
   - frt_breach
   - waiting_time_escalation

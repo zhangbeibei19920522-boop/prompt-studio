@@ -5,6 +5,7 @@ import type {
   KnowledgeChunk,
   KnowledgeCoverageAudit,
   KnowledgeParent,
+  KnowledgeParentPage,
   KnowledgeStageSummary,
   KnowledgeVersion,
 } from '@/types/database'
@@ -123,6 +124,35 @@ function mapRowToKnowledgeVersion(row: KnowledgeVersionRow): KnowledgeVersion {
   }
 }
 
+function clampPage(value: number | undefined): number {
+  if (!Number.isFinite(value) || !value || value < 1) return 1
+  return Math.floor(value)
+}
+
+function clampPageSize(value: number | undefined): number {
+  if (!Number.isFinite(value) || !value || value < 1) return 50
+  return Math.min(200, Math.floor(value))
+}
+
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, (match) => `\\${match}`)
+}
+
+function expandButtonSymbolTokens(value: string): string {
+  return value
+    .replace(/\b(channel|volume|ch|vol)\s*[+＋]\s*(?=(?:panel\s+)?(?:button|key)\b)/gi, '$1 plus ')
+    .replace(/\b(channel|volume|ch|vol)\s*[-−–—]\s*(?=(?:panel\s+)?(?:button|key)\b)/gi, '$1 minus ')
+}
+
+function normalizeQuestionForReviewLookup(value: string | undefined): string {
+  return expandButtonSymbolTokens(value ?? '')
+    .toLowerCase()
+    .replace(/^\d+[\.\)]\s*/, '')
+    .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
 export function findKnowledgeParentsByVersionId(knowledgeVersionId: string): KnowledgeParent[] {
   const db = getDb()
   const rows = db
@@ -131,12 +161,112 @@ export function findKnowledgeParentsByVersionId(knowledgeVersionId: string): Kno
   return rows.map(mapRowToKnowledgeParent)
 }
 
+export function findKnowledgeReviewParentsByVersionId(
+  knowledgeVersionId: string,
+  questions: string[],
+): KnowledgeParent[] {
+  const normalizedQuestions = new Set(
+    questions.map((question) => normalizeQuestionForReviewLookup(question)).filter(Boolean),
+  )
+  if (normalizedQuestions.size === 0) return []
+
+  return findKnowledgeParentsByVersionId(knowledgeVersionId).filter((parent) => {
+    if (normalizedQuestions.has(normalizeQuestionForReviewLookup(parent.question))) return true
+    return parent.questionAliases.some((alias) => normalizedQuestions.has(normalizeQuestionForReviewLookup(alias)))
+  })
+}
+
 export function findKnowledgeChunksByVersionId(knowledgeVersionId: string): KnowledgeChunk[] {
   const db = getDb()
   const rows = db
     .prepare('SELECT * FROM knowledge_chunks WHERE knowledge_version_id = ? ORDER BY chunk_order ASC, created_at ASC')
     .all(knowledgeVersionId) as KnowledgeChunkRow[]
   return rows.map(mapRowToKnowledgeChunk)
+}
+
+export function findKnowledgeChunksByParentId(knowledgeVersionId: string, parentId: string): KnowledgeChunk[] {
+  const db = getDb()
+  const rows = db
+    .prepare(`
+      SELECT *
+      FROM knowledge_chunks
+      WHERE knowledge_version_id = ? AND parent_id = ?
+      ORDER BY chunk_order ASC, created_at ASC
+    `)
+    .all(knowledgeVersionId, parentId) as KnowledgeChunkRow[]
+  return rows.map(mapRowToKnowledgeChunk)
+}
+
+export function findKnowledgeParentsPageByVersionId(
+  knowledgeVersionId: string,
+  options: {
+    page?: number
+    pageSize?: number
+    query?: string
+  } = {},
+): KnowledgeParentPage {
+  const db = getDb()
+  const page = clampPage(options.page)
+  const pageSize = clampPageSize(options.pageSize)
+  const query = (options.query ?? '').trim()
+  const offset = (page - 1) * pageSize
+  const params: Record<string, unknown> = {
+    knowledgeVersionId,
+    limit: pageSize,
+    offset,
+  }
+  const whereClauses = ['p.knowledge_version_id = @knowledgeVersionId']
+
+  if (query) {
+    params.query = `%${escapeLike(query.toLowerCase())}%`
+    whereClauses.push(`
+      (
+        lower(p.question) LIKE @query ESCAPE '\\'
+        OR lower(p.answer) LIKE @query ESCAPE '\\'
+        OR lower(p.question_aliases_json) LIKE @query ESCAPE '\\'
+        OR lower(p.metadata_json) LIKE @query ESCAPE '\\'
+        OR EXISTS (
+          SELECT 1
+          FROM knowledge_chunks c
+          WHERE c.knowledge_version_id = p.knowledge_version_id
+            AND c.parent_id = p.id
+            AND (
+              lower(c.chunk_text) LIKE @query ESCAPE '\\'
+              OR lower(c.embedding_text) LIKE @query ESCAPE '\\'
+              OR lower(c.metadata_json) LIKE @query ESCAPE '\\'
+            )
+        )
+      )
+    `)
+  }
+
+  const whereSql = whereClauses.join(' AND ')
+  const total = (
+    db.prepare(`SELECT COUNT(*) as count FROM knowledge_parents p WHERE ${whereSql}`).get(params) as { count: number }
+  ).count
+  const rows = db
+    .prepare(`
+      SELECT p.*
+      FROM knowledge_parents p
+      WHERE ${whereSql}
+      ORDER BY p.rowid ASC
+      LIMIT @limit OFFSET @offset
+    `)
+    .all(params) as KnowledgeParentRow[]
+
+  return {
+    items: rows.map(mapRowToKnowledgeParent),
+    total,
+    page,
+    pageSize,
+    query,
+  }
+}
+
+export function findKnowledgeVersionSummaryById(id: string): KnowledgeVersion | null {
+  const db = getDb()
+  const row = db.prepare('SELECT * FROM knowledge_versions WHERE id = ?').get(id) as KnowledgeVersionRow | undefined
+  return row ? mapRowToKnowledgeVersion(row) : null
 }
 
 export function findKnowledgeVersionById(id: string): KnowledgeVersion | null {

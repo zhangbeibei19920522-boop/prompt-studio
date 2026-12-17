@@ -1,5 +1,88 @@
 import type { ConversationAuditRunEvent, StreamEvent, TestRunEvent } from '@/types/ai'
 import type { MessageReference, TestSuiteRoutingConfig } from '@/types/database'
+import type { RuntimeEvent, SentimentRuntimeResult } from '@/lib/sentiment-agent/runtime'
+
+export type SentimentAgentStreamEvent =
+  | { type: 'runtime-event'; event: RuntimeEvent }
+  | { type: 'done'; data: SentimentRuntimeResult; sessionId?: string }
+  | { type: 'error'; message: string }
+
+function joinApiPath(basePath: string, path: string): string {
+  const joined = `${basePath.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`
+  // 用纯净 origin 解析成绝对 URL：demo 链接带 Basic Auth 凭证（user:pass@host）时，
+  // 相对路径会被浏览器带上凭证，而 fetch/Request 规范禁止 URL 含凭证 → 直接抛错。
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return new URL(joined, window.location.origin).toString()
+  }
+  return joined
+}
+
+/**
+ * Stream Sentiment Agent progress and final result via SSE.
+ */
+export async function* streamSentimentAgentChat(request: {
+  apiBasePath?: string
+  sessionId: string
+  content: string
+  account: string
+  projectName?: string
+  threadContext?: string
+  headers?: Record<string, string>
+}): AsyncGenerator<SentimentAgentStreamEvent> {
+  const res = await fetch(joinApiPath(request.apiBasePath ?? '/api/sentiment-agent', 'chat'), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(request.headers ?? {}),
+    },
+    body: JSON.stringify({
+      sessionId: request.sessionId,
+      content: request.content,
+      account: request.account,
+      projectName: request.projectName,
+      threadContext: request.threadContext,
+      stream: true,
+    }),
+  })
+
+  if (!res.ok) {
+    const text = await res.text()
+    yield { type: 'error', message: `Sentiment Agent 请求失败 (${res.status}): ${text}` }
+    return
+  }
+
+  const reader = res.body?.getReader()
+  if (!reader) {
+    yield { type: 'error', message: '无法读取 Sentiment Agent 响应流' }
+    return
+  }
+
+  const decoder = new TextDecoder()
+  let buffer = ''
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+
+    buffer += decoder.decode(value, { stream: true })
+    const lines = buffer.split('\n')
+    buffer = lines.pop() ?? ''
+
+    for (const line of lines) {
+      const trimmed = line.trim()
+      if (!trimmed || !trimmed.startsWith('data: ')) continue
+
+      const payload = trimmed.slice(6)
+      try {
+        const event: SentimentAgentStreamEvent = JSON.parse(payload)
+        yield event
+        if (event.type === 'done' || event.type === 'error') return
+      } catch {
+        // Skip malformed data
+      }
+    }
+  }
+}
 
 /**
  * Stream chat with the Agent API via SSE.

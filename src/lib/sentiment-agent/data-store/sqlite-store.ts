@@ -3,7 +3,8 @@ import { nanoid } from "nanoid"
 import type Database from "better-sqlite3"
 
 import { getDb } from "@/lib/db"
-import type { DataMetricsStoreProvider } from "@/lib/sentiment-agent/tool-layer"
+import type { DataMetricsStoreProvider, ToolLayerInput, ToolLayerProviderContext } from "@/lib/sentiment-agent/tool-layer"
+import { aggregateAgentCompliance } from "./rule-evaluations-store"
 import { normalizeSentimentConversation, normalizeSentimentDetail } from "./normalizers"
 import { createInMemorySentimentDataStore, createSentimentDataStoreProvider } from "./store"
 import type {
@@ -370,6 +371,39 @@ function loadMemoryStore(db: Database.Database): InMemorySentimentDataStore {
   return memory
 }
 
+const COMPLIANCE_METRIC_IDS = new Set([
+  "agent_overall_compliance_rate",
+  "agent_rule_compliance_rate",
+])
+
+// 当查询请求合规率指标时，从 sentiment_rule_evaluations 聚合每个坐席的
+// 整体合规率并注入到内存 store，使排名/排序可用真实评估数据。
+function applyComplianceLookup(
+  store: InMemorySentimentDataStore,
+  input: ToolLayerInput,
+  context: ToolLayerProviderContext
+): void {
+  if (!store.setComplianceLookup) return
+  const query = input as {
+    metrics?: string[]
+    sort?: { metric?: string }
+    scope?: { account?: string | null }
+    window?: { start?: string; end?: string }
+  }
+  const requested = [...(query.metrics ?? []), query.sort?.metric ?? ""]
+  if (!requested.some((id) => COMPLIANCE_METRIC_IDS.has(id))) return
+
+  const account = query.scope?.account ?? context.account ?? ""
+  const windowStart = query.window?.start ?? ""
+  const windowEnd = query.window?.end ?? ""
+  if (!account || !windowStart || !windowEnd) return
+
+  const aggregates = aggregateAgentCompliance(account, windowStart, windowEnd)
+  store.setComplianceLookup(
+    aggregates.map((a) => ({ agent: a.agent, overallComplianceRate: a.overallComplianceRate }))
+  )
+}
+
 export function createSqliteSentimentDataStore(database: Database.Database = getDb()): SqliteSentimentDataStore {
   return {
     db: database,
@@ -498,13 +532,23 @@ export function createSqliteSentimentDataStore(database: Database.Database = get
       insertRawReport(database, input)
     },
     queryMetrics(input, context) {
-      return loadMemoryStore(database).queryMetrics(input, context)
+      const store = loadMemoryStore(database)
+      applyComplianceLookup(store, input, context)
+      return store.queryMetrics(input, context)
     },
     queryConversations(input, context) {
       return loadMemoryStore(database).queryConversations(input, context)
     },
     createProvider(): DataMetricsStoreProvider {
-      return createSentimentDataStoreProvider(loadMemoryStore(database))
+      const store = loadMemoryStore(database)
+      const provider = createSentimentDataStoreProvider(store)
+      return {
+        queryMetrics(input, context) {
+          applyComplianceLookup(store, input, context)
+          return provider.queryMetrics(input, context)
+        },
+        queryConversations: provider.queryConversations,
+      }
     },
   }
 }

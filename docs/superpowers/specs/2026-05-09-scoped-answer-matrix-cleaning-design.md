@@ -99,6 +99,7 @@ Question
 Alternative Saying
 default / defalut
 显式 scope 列：model / platform / region / channel / productCategory 等
+metadata 列：intent / domain / subject / device / product_model / tags 等
 ```
 
 scope answer 列的列头需要被规范化成 scope key/value。第一阶段优先支持：
@@ -464,6 +465,48 @@ scope 合并优先级：
 - `scope_text`
 
 顶层 `scope_terms` 是新生成的检索字段，不应和历史 metadata 中的 `scope_terms` 混用覆盖。如果历史 metadata 里已有 `scope_terms`，需要保留在 metadata，并把规范化后的适用范围写入顶层 `scope_terms`。
+
+## 通用 Metadata 覆盖
+
+清洗链路需要有一层独立的 metadata enrichment，不能依赖 OPPO 专用的 `faq_metadata.py`。这层逻辑面向所有知识库，按优先级处理：
+
+1. 源文件显式 metadata 列优先，例如 `intent`、`domain`、`subject`、`device`、`product_model`、`tags`。
+2. 源文件没有给值时，再用通用规则从 question、answer、scope 推断。
+3. 通用规则只补空字段，不覆盖源文件已有字段。
+4. metadata 列是保留列，不应被 `faq_matrix` 或 `scoped_answer_matrix` 当成 answer variant。
+
+通用规则第一阶段只做轻量、可解释的启发式补齐：
+
+- `intent`：识别 `how_to`、`definition`、`compatibility`、`troubleshooting`、`specification`、`policy`。
+- `domain`：识别 connectivity、audio、video、gaming、remote_control、power、setup、warranty 等通用领域。
+- `subject`：从问题句式中抽取主题，例如 `What is HDMI 1.4?` -> `HDMI 1.4`。
+- `device`：从 TV、phone、router、appliance、wearable、audio device 等通用设备词推断。
+- `product_model`：优先来自 `metadata.scope.productModel` 或源文件 product model 字段，再从问答文本中识别型号形态。
+
+输出需要写回 parent/chunk 的 `metadata`，例如：
+
+```json
+{
+  "intent": "definition",
+  "domain": "connectivity",
+  "subject": "HDMI 1.4",
+  "device": "tv",
+  "product_model": "65M550KU",
+  "metadataSource": "generic_rules"
+}
+```
+
+如果源文件已有字段，则保留源值并标记来源：
+
+```json
+{
+  "intent": "source_how_to",
+  "subject": "Source HDMI ARC",
+  "domain": "Source Domain",
+  "device": "Source Device",
+  "metadataSource": "source"
+}
+```
 
 ## Question Alias
 

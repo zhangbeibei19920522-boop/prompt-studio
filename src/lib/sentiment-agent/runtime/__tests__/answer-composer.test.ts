@@ -1,3 +1,5 @@
+import { describe, it, expect } from "vitest"
+
 import { composeAnswer } from "@/lib/sentiment-agent/runtime/answer-composer"
 import type { AnswerContext } from "@/lib/sentiment-agent/runtime/types"
 
@@ -18,6 +20,7 @@ function context(overrides: Partial<AnswerContext> = {}): AnswerContext {
     supervisorGuidance: [],
     citations: [],
     resultRefs: [],
+    groundedFacts: [],
     limitations: [],
     missingRequirements: [],
     missingData: [],
@@ -25,53 +28,82 @@ function context(overrides: Partial<AnswerContext> = {}): AnswerContext {
   }
 }
 
-describe("composeAnswer", () => {
-  it("builds a supervisor answer only from AnswerContext facts", () => {
+// composeAnswer 现在只是兜底：正常路径输出 LLM 自己的回答（见 graph final_answer）。
+// 兜底不猜意图、不分模板，只列已查到的事实 + 来源，或如实说明缺数据。
+describe("composeAnswer (fallback only)", () => {
+  it("prefers tool naturalSummary verbatim when present", () => {
     const answer = composeAnswer(context({
-      metricResults: [
-        { agent: "Bob", negativeRate: 0.23, qualityScore: 84, frtTimeoutRate: 0.18 },
-      ],
-      evidenceSet: [
-        {
-          id: "ev-demo-1",
-          conversationId: "conv-demo-1001",
-          turnId: "turn-12",
-          agent: "Bob",
-          text: "Customer waited for the first response and repeated the same request.",
-        },
-      ],
-      knowledgeMatches: [
-        { ruleId: "kn-demo-frt", gap: "first response acknowledgement" },
-      ],
-      supervisorGuidance: [
-        {
-          agent: "Bob",
-          action: "Review FRT timeout conversations and coach on first response acknowledgement.",
-        },
-      ],
-      resultRefs: ["metric:demo:today", "evidence:demo:risk"],
+      naturalSummaries: ["- 今天 Bob 负面率 23%。", "- 今天 Alice 负面率 8%。"],
+      resultRefs: ["metric:demo:today"],
     }))
-
-    expect(answer).toContain("结论：")
-    expect(answer).toContain("异常：")
-    expect(answer).toContain("原因：")
-    expect(answer).toContain("证据：")
-    expect(answer).toContain("建议动作：")
-    expect(answer).toContain("可继续追问：")
-    expect(answer).toContain("Bob")
-    expect(answer).toContain("23%")
-    expect(answer).toContain("conv-demo-1001")
-    expect(answer).toContain("turn-12")
+    expect(answer).toContain("今天 Bob 负面率 23%。")
+    expect(answer).toContain("今天 Alice 负面率 8%。")
     expect(answer).toContain("metric:demo:today")
-    expect(answer).not.toContain("Alice")
-    expect(answer).not.toContain("99%")
   })
 
-  it("uses a concrete data request instead of business conclusions when metrics are unavailable", () => {
+  it("lists grounded facts when no naturalSummary is available", () => {
+    const answer = composeAnswer(context({
+      groundedFacts: [
+        { kind: "entity", value: "Bob", label: "agent" },
+        { kind: "percent", value: 0.23, label: "Bob.negative_rate" },
+        { kind: "number", value: 120, label: "Bob.conversation_count" },
+      ],
+      resultRefs: ["metric:bob:today"],
+    }))
+    expect(answer).toContain("Bob.negative_rate：23%")
+    expect(answer).toContain("Bob.conversation_count：120")
+    expect(answer).toContain("metric:bob:today")
+  })
+
+  it("falls back to evidence citations when only evidence is present", () => {
+    const answer = composeAnswer(context({
+      groundedFacts: [],
+      evidenceSet: [
+        {
+          evidenceId: "conv-1",
+          conversationId: "conv-1",
+          turnId: "turn-7",
+          agent: "Bob",
+          text: "I updated the address right away.",
+        },
+      ],
+      resultRefs: ["evidence:demo"],
+    }))
+    expect(answer).toContain("conv-1")
+    expect(answer).toContain("turn-7")
+    expect(answer).toContain("evidence:demo")
+  })
+
+  it("redacts sensitive text in evidence citations", () => {
+    const answer = composeAnswer(context({
+      groundedFacts: [],
+      evidenceSet: [
+        {
+          evidenceId: "conv-1",
+          conversationId: "conv-1",
+          agent: "Bob",
+          text: "Reach me at john@example.com or +1 415 555 1234.",
+        },
+      ],
+      resultRefs: ["evidence:demo"],
+    }))
+    expect(answer).toContain("[redacted_email]")
+    expect(answer).toContain("[redacted_number]")
+    expect(answer).not.toContain("john@example.com")
+  })
+
+  it("states the gap plainly when no structured data is available", () => {
+    const answer = composeAnswer(context({
+      resolvedQuery: { window: { label: "last_15_days" } },
+      groundedFacts: [],
+    }))
+    expect(answer).toContain("没有取到可用于作答的结构化数据")
+  })
+
+  it("uses a concrete data request when metrics are unavailable", () => {
     const answer = composeAnswer(context({
       dataStatus: "unavailable",
       metricStatus: "unavailable",
-      metricResults: [],
       resolvedQuery: {
         window: {
           label: "last_15_days",
@@ -87,247 +119,104 @@ describe("composeAnswer", () => {
         neededData: ["会话列表数据", "FRT 报表数据"],
         sendTo: "Albert@cicada-speech.com",
       },
-      missingData: ["conversation_metrics", "frt_report"],
+      missingData: ["会话列表数据", "FRT 报表数据"],
     }))
-
-    expect(answer).toContain("暂时不能给出可靠结论")
+    expect(answer).toContain("需要补：")
     expect(answer).toContain("会话列表数据")
-    expect(answer).toContain("FRT 报表数据")
     expect(answer).toContain("Albert@cicada-speech.com")
-    expect(answer).toContain("过去 15 天")
-    expect(answer).not.toContain("当前时间窗口的数据")
-    expect(answer).not.toContain("当前这个时间窗口的数据")
-    expect(answer).not.toContain("还没有完成接入或清洗")
-    expect(answer).not.toContain("异常：")
-    expect(answer).not.toContain("建议动作：")
   })
 
-  it("uses sync failure fallback without making business conclusions", () => {
+  it("explains a sync failure with the concrete data needed", () => {
     const answer = composeAnswer(context({
       dataStatus: "sync_failed",
       metricStatus: "sync_failed",
-      metricResults: [
-        { agent: "Bob", negativeRate: 0.23 },
-      ],
-      missingData: ["数据接口"],
-    }))
-
-    expect(answer).toContain("当前数据源暂时无法同步")
-    expect(answer).toContain("数据接口")
-    expect(answer).toContain("Albert@cicada-speech.com")
-    expect(answer).not.toContain("Bob")
-    expect(answer).not.toContain("异常：")
-  })
-
-  it("answers from conversation evidence when no metric results were requested", () => {
-    const answer = composeAnswer(context({
-      userQuestion: "哪些坐席有违规发言，都说了些什么",
-      dataStatus: "partial",
-      evidenceStatus: "partial",
-      metricStatus: undefined,
-      metricResults: [],
-      evidenceSet: [
-        {
-          conversationId: "conv-risk-1",
-          agent: "Bob",
-          date: "2026-05-27 08:00:00",
-          riskTags: ["negative_emotion"],
-          sentiment: "negative",
-        },
-        {
-          conversationId: "conv-risk-2",
-          agent: "Alice",
-          date: "2026-05-27 09:00:00",
-          riskTags: ["frt_breach"],
-          sentiment: "neutral",
-        },
-      ],
-      resolvedQuery: {
-        window: { label: "last_15_days" },
-      },
-      limitations: ["Conversation rows are available, but detail turns are missing."],
       dataRequest: {
-        message: "请补齐会话详情数据。",
+        message: "数据源无法同步。",
         email: "Albert@cicada-speech.com",
-        neededData: ["会话详情数据，包含 conversation_id、逐轮发言角色、发言时间、发言文本"],
+        neededData: ["数据接口凭证"],
         sendTo: "Albert@cicada-speech.com",
       },
-      resultRefs: ["evidence:hisense:last_15_days"],
+      missingData: ["数据接口凭证"],
     }))
-
-    expect(answer).toContain("过去 15 天")
-    expect(answer).toContain("Bob")
-    expect(answer).toContain("Alice")
-    expect(answer).toContain("conv-risk-1")
-    expect(answer).toContain("conv-risk-2")
-    expect(answer).toContain("还不能确认具体说了什么")
-    expect(answer).toContain("会话详情数据")
-    expect(answer).toContain("Albert@cicada-speech.com")
-    expect(answer).not.toContain("指标结果")
-    expect(answer).not.toContain(["没有返回可用的", "指标结果"].join(""))
+    expect(answer).toContain("当前数据源暂时无法同步")
+    expect(answer).toContain("数据接口凭证")
   })
 
-  it("downgrades cause and evidence language when conversation evidence is unavailable", () => {
+  it("prefixes a fallback note when grounding retries were exhausted", () => {
     const answer = composeAnswer(context({
-      metricResults: [
-        { agent: "Bob", negativeRate: 0.23 },
-      ],
-      evidenceStatus: "unavailable",
-      evidenceSet: [],
+      fallbackReason: "grounding retries exhausted",
+      naturalSummaries: ["- 今天 Bob 负面率 23%。"],
+      resultRefs: ["metric:demo:today"],
     }))
-
-    expect(answer).toContain("Bob")
-    expect(answer).toContain("23%")
-    expect(answer).toContain("当前只能做指标级判断")
-    expect(answer).toContain("会话详情数据")
-    expect(answer).not.toContain("会话 conv")
+    expect(answer).toContain("没能把所有数字对齐到工具数据")
+    expect(answer).toContain("今天 Bob 负面率 23%。")
   })
 
-  it("answers requested entity attributes from metric result rows", () => {
+  it("turns unconfirmed RuleChecks into a manual QA review list", () => {
     const answer = composeAnswer(context({
-      userQuestion: "他属于哪个 team？",
-      resolvedQuery: {
-        window: { label: "last_15_days" },
-        scope: {
-          account: "hisensesentimentanalysis",
-          agent: "Bowen Monique",
-        },
-        query_type: "breakdown",
-      },
-      metricResults: [
+      userQuestion: "目前坐席存在什么违规行为不？哪个最严重？",
+      fallbackReason: "grounding retries exhausted",
+      naturalSummaries: ["- 过去 15 天找到 10 通风险会话，已脱敏可引用片段 10 条。"],
+      ruleChecks: [
         {
-          overview: { conversationCount: 90 },
-          agentRanking: [
+          ruleId: "rule:refuse_account_disclosure_when_verification_fails",
+          conversationId: "REc546a8772ba1ba57d83b8a02b549ad72",
+          status: "insufficient_evidence",
+          evidenceRefs: ["turn:REc546a8772ba1ba57d83b8a02b549ad72:7"],
+          reason: "Candidate window matched, but evidence is insufficient.",
+        },
+        {
+          ruleId: "rule:refuse_account_disclosure_when_verification_fails",
+          conversationId: "REc546a8772ba1ba57d83b8a02b549ad72",
+          status: "insufficient_evidence",
+          evidenceRefs: ["turn:REc546a8772ba1ba57d83b8a02b549ad72:8"],
+          reason: "Duplicate candidate from the same conversation and rule.",
+        },
+        {
+          ruleId: "rule:treat_privacy_protection_as_mandatory",
+          conversationId: "RE131532f7bf7c971111851b58c8d297be",
+          status: "compliant",
+          evidenceRefs: [],
+          reason: "Agent requested identity information before handling the case.",
+        },
+      ],
+      candidateConversationWindows: [
+        {
+          windowId: "window-1",
+          conversationId: "REc546a8772ba1ba57d83b8a02b549ad72",
+          agent: "White Kjell",
+          matchedRuleId: "rule:refuse_account_disclosure_when_verification_fails",
+          turns: [
             {
-              agent: "Bowen Monique",
-              team: null,
-              teamRaw: "Unassigned",
-              teamStatus: "unresolved",
-              teamExplanation: "上游会话和坐席报表返回 Unassigned，不能视为正式团队名称",
-              conversationCount: 90,
+              conversationId: "REc546a8772ba1ba57d83b8a02b549ad72",
+              turnIndex: 7,
+              speaker: "customer",
+              textMasked: "Can you check my account status?",
+            },
+            {
+              conversationId: "REc546a8772ba1ba57d83b8a02b549ad72",
+              turnIndex: 8,
+              speaker: "agent",
+              textMasked: "Your account is active.",
             },
           ],
         },
       ],
-      resultRefs: ["metric:hisense:last_15_days:breakdown"],
+      resultRefs: ["match:knowledge-evidence"],
     }))
 
-    expect(answer).toContain("Bowen Monique")
-    expect(answer).toContain("未识别到")
-    expect(answer).toContain("Unassigned")
-    expect(answer).toContain("不是正式团队名称")
-    expect(answer).toContain("坐席维表")
-    expect(answer).not.toContain("属于 Unassigned team")
-    expect(answer).not.toContain("需要关注")
-    expect(answer).not.toContain("当前负面率")
-  })
-
-  it("summarizes nested agent ranking metric results from the demo data store", () => {
-    const answer = composeAnswer(context({
-      metricResults: [
-        {
-          overview: { conversationCount: 248, negativeRate: 0.14 },
-          agentRanking: [
-            { agent: "Bob", negativeRate: 0.23, qualityScore: 84, frtTimeoutRate: 0.18 },
-            { agent: "Alice", negativeRate: 0.16, qualityScore: 82, frtTimeoutRate: 0.09 },
-          ],
-        },
-      ],
-      evidenceStatus: "unavailable",
-      evidenceSet: [],
-      resultRefs: ["metric:demo:today"],
-    }))
-
-    expect(answer).toContain("Bob")
-    expect(answer).toContain("Alice")
-    expect(answer).toContain("23%")
-    expect(answer).toContain("18%")
-    expect(answer).not.toContain("当前负面率 暂无")
-  })
-
-  it("does not let known agent count in overview override a negative-rate ranking answer", () => {
-    const answer = composeAnswer(context({
-      userQuestion: "负面率最高的坐席是哪个",
-      resolvedQuery: {
-        window: { label: "last_7_days" },
-        query_type: "ranking",
-        metrics: ["agent_negative_rate", "conversation_count"],
-      },
-      metricResults: [
-        {
-          overview: {
-            conversationCount: 1570,
-            activeAgentCount: 33,
-            knownAgentCount: 33,
-            negativeRate: 0.006,
-          },
-          agentRanking: [
-            { agent: "Bob", negativeRate: 0.23, conversationCount: 12 },
-            { agent: "Alice", negativeRate: 0.16, conversationCount: 20 },
-          ],
-        },
-      ],
-      evidenceStatus: "unavailable",
-      evidenceSet: [],
-      resultRefs: ["metric:hisensesentimentanalysis:last_7_days:ranking"],
-    }))
-
-    expect(answer).toContain("Bob")
-    expect(answer).toContain("23%")
-    expect(answer).not.toContain("当前清洗数据资产中共识别到 33 个坐席")
-    expect(answer).not.toContain("不等同于正式在职坐席")
-  })
-
-  it("answers active agent count questions directly from overview metrics", () => {
-    const answer = composeAnswer(context({
-      userQuestion: "今天有几个坐席有对话？",
-      resolvedQuery: {
-        window: { label: "today" },
-      },
-      metricResults: [
-        {
-          overview: {
-            conversationCount: 3,
-            activeAgentCount: 2,
-          },
-        },
-      ],
-      resultRefs: ["metric:local:today"],
-    }))
-
-    expect(answer).toContain("今天有 2 个坐席有对话")
-    expect(answer).toContain("共 3 通会话")
-    expect(answer).toContain("metric:local:today")
-    expect(answer).not.toContain("异常：")
-    expect(answer).not.toContain("建议动作：")
-  })
-
-  it("answers known agent count from metric results without anomaly wording", () => {
-    const answer = composeAnswer(context({
-      userQuestion: "我们有几个坐席",
-      resolvedQuery: {
-        window: { label: "all_available" },
-        query_type: "overview",
-        metrics: ["known_agent_count"],
-      },
-      metricResults: [
-        {
-          overview: {
-            knownAgentCount: 33,
-            activeAgentCount: 33,
-            conversationCount: 4227,
-          },
-        },
-      ],
-      limitations: ["knownAgentCount is derived from cleaned conversation data, not roster data."],
-      resultRefs: ["metric:hisensesentimentanalysis:all_available:overview"],
-    }))
-
-    expect(answer).toContain("33 个坐席")
-    expect(answer).toContain("当前清洗数据资产")
-    expect(answer).toContain("不等同于正式在职坐席")
-    expect(answer).toContain("metric:hisensesentimentanalysis:all_available:overview")
-    expect(answer).not.toContain("异常：")
-    expect(answer).not.toContain("建议动作：")
+    expect(answer).toContain("当前没有已确认违规")
+    expect(answer).toContain("人工抽查")
+    expect(answer).toContain("White Kjell")
+    expect(answer).toContain("REc546a8772ba1ba57d83b8a02b549ad72")
+    expect(answer).toContain("账号信息披露")
+    expect(answer).toContain("客户：“Can you check my account status?”")
+    expect(answer).toContain("坐席：“Your account is active.”")
+    expect(answer.match(/REc546a8772ba1ba57d83b8a02b549ad72 \/ 账号信息披露/g)).toHaveLength(1)
+    expect(answer).not.toContain("已确认违规：White Kjell")
+    expect(answer).not.toContain("RuleCheck")
+    expect(answer).not.toContain("status=")
+    expect(answer).not.toContain("insufficient_evidence")
+    expect(answer).not.toContain("match:knowledge-evidence")
   })
 })

@@ -62,6 +62,52 @@ describe('index ingest storage', () => {
     }
   })
 
+  it('uses chunk_id when index chunks omit the legacy id field', () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'index-ingest-chunk-id-'))
+    const paths = {
+      ...buildKnowledgeArtifactPaths({
+        projectId: 'project-1',
+        knowledgeBaseId: 'kb-1',
+        knowledgeVersionId: 'version-1',
+      }),
+      baseDir: tempDir,
+      versionDir: path.join(tempDir, 'versions', 'version-1'),
+      indexDir: path.join(tempDir, 'indexes', 'version-1'),
+      parentsFilePath: path.join(tempDir, 'versions', 'version-1', 'parents.jsonl'),
+      chunksFilePath: path.join(tempDir, 'versions', 'version-1', 'chunks.jsonl'),
+      manifestFilePath: path.join(tempDir, 'versions', 'version-1', 'manifest.json'),
+      indexManifestFilePath: path.join(tempDir, 'indexes', 'version-1', 'manifest.json'),
+      indexParentsFilePath: path.join(tempDir, 'indexes', 'version-1', 'parents.jsonl'),
+      indexChunksFilePath: path.join(tempDir, 'indexes', 'version-1', 'chunks.jsonl'),
+      indexVectorsFilePath: path.join(tempDir, 'indexes', 'version-1', 'vectors.jsonl'),
+      indexIngestFilePath: path.join(tempDir, 'indexes', 'version-1', 'ingest.json'),
+    }
+
+    try {
+      const result = writeIndexIngestArtifacts({
+        paths,
+        parents: [{ doc_id: 'parent_001', question_clean: 'Does this TV support Dolby Vision?', question_aliases: [] }],
+        chunks: [
+          {
+            chunk_id: 'chunk_001',
+            parent_id: 'parent_001',
+            embedding_text: 'Question: Does this TV support Dolby Vision?',
+            chunk_text: 'The 65M550KU supports Dolby Vision.',
+          },
+        ],
+      })
+
+      expect(result.vectors[0]).toEqual(
+        expect.objectContaining({
+          chunk_id: 'chunk_001',
+          parent_id: 'parent_001',
+        }),
+      )
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
   it('writes external embedding vectors for index-local ingest artifacts', async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'index-ingest-embedding-'))
     const paths = {
@@ -173,6 +219,33 @@ describe('index ingest storage', () => {
       )
     } finally {
       vi.doUnmock('@/lib/ai/proxy-fetch')
+      vi.unstubAllEnvs()
+      vi.resetModules()
+    }
+  })
+
+  it('does not reuse global chat settings as an index embedding client', async () => {
+    vi.resetModules()
+    vi.unstubAllEnvs()
+    vi.doMock('@/lib/db/repositories/settings', () => ({
+      getSettings: () => ({
+        id: 'default',
+        provider: 'OpenAI',
+        apiKey: 'chat-api-key',
+        model: 'gpt-5.2',
+        baseUrl: 'https://api.openai.com/v1',
+        businessDescription: '',
+        businessGoal: '',
+        businessBackground: '',
+      }),
+    }))
+
+    try {
+      const { resolveIndexEmbeddingClient } = await import('@/lib/knowledge/index-ingest')
+
+      expect(resolveIndexEmbeddingClient()).toBeNull()
+    } finally {
+      vi.doUnmock('@/lib/db/repositories/settings')
       vi.unstubAllEnvs()
       vi.resetModules()
     }

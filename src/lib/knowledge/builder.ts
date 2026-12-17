@@ -14,14 +14,49 @@ import type {
   KnowledgeStageSummary,
 } from '@/types/database'
 
+import { enrichKnowledgeMetadata } from './metadata-enrichment'
+import { splitKnowledgeAnswerIntoChunks } from './chunking'
+import {
+  buildQuestionAliasTypoVariants,
+  buildQuestionStrongPhrases,
+  buildQuestionStrongPhraseSignatures,
+  classifyKnowledgeAnswerType,
+} from './answer-type'
+import {
+  buildAnswerPreview,
+  buildDeliveryEmbeddingText,
+  buildDeliveryTokenizedText,
+} from './retrieval-fields'
 import { getKnowledgeRuntimeProfile } from './profile'
 
 export interface KnowledgeArtifactParentRecord {
   id: string
+  doc_id: string
   question: string
+  question_raw: string
   question_clean: string
+  question_normalized: string
+  question_signature: string
+  question_strong_phrases: string[]
+  question_strong_phrase_signatures: string[]
   answer: string
+  answer_raw: string
+  answer_clean: string
   question_aliases: string[]
+  question_alias_signatures: string[]
+  scope_terms: string[]
+  scope_text: string
+  intent: string
+  subject: string
+  device: string
+  domain: string
+  answer_type: string
+  answer_type_source: string
+  answer_type_confidence: number
+  answer_type_reason: string
+  answer_type_review_required: boolean
+  source_parent_questions: string[]
+  is_exact_faq: boolean
   metadata: Record<string, unknown>
   source_files: string[]
   source_record_ids: string[]
@@ -33,12 +68,41 @@ export interface KnowledgeArtifactParentRecord {
 
 export interface KnowledgeArtifactChunkRecord {
   id: string
+  chunk_id: string
+  doc_id: string
   parent_id: string
   chunk_order: number
   section_title: string
   chunk_text: string
+  context_text: string
   embedding_text: string
+  tokenized_text: string
+  answer_preview: string
   chunk_type: string
+  question_raw: string
+  question_clean: string
+  question_normalized: string
+  question_signature: string
+  question_strong_phrases: string[]
+  question_strong_phrase_signatures: string[]
+  question_aliases: string[]
+  question_alias_signatures: string[]
+  scope_terms: string[]
+  scope_text: string
+  intent: string
+  subject: string
+  device: string
+  domain: string
+  answer_type: string
+  answer_type_source: string
+  answer_type_confidence: number
+  answer_type_reason: string
+  answer_type_review_required: boolean
+  source_files: string[]
+  source_record_ids: string[]
+  source_parent_questions: string[]
+  record_kind: string
+  is_exact_faq: boolean
   metadata: Record<string, unknown>
 }
 
@@ -68,7 +132,7 @@ type SourceContentProfile = 'spreadsheet' | 'explicit_qa' | 'composite_doc' | 'p
 type CandidateStatus = 'include' | 'exclude'
 type RouteStatus = 'include' | 'exclude' | 'high_risk'
 type StructureType = 'explicit_faq' | 'composite_doc'
-type FaqSheetLayout = 'faq_table' | 'faq_matrix' | 'sheet_scoped_faq' | 'spec_table' | 'ignore' | 'unsupported'
+type FaqSheetLayout = 'faq_table' | 'faq_matrix' | 'scoped_answer_matrix' | 'sheet_scoped_faq' | 'spec_table' | 'ignore' | 'unsupported'
 type ScopeMap = Record<string, string[]>
 
 interface SourceManifestRecord {
@@ -89,9 +153,18 @@ interface StageRecord {
   sourceDocumentId: string
   sourceDocumentName: string
   sourceType: 'document' | 'manual' | 'repair'
-  extractionKind: 'table_row' | 'platform_variant' | 'spec_table' | 'explicit_qa' | 'composite_doc' | 'manual' | 'repair'
+  extractionKind:
+    | 'table_row'
+    | 'platform_variant'
+    | 'scoped_answer_matrix'
+    | 'spec_table'
+    | 'explicit_qa'
+    | 'composite_doc'
+    | 'manual'
+    | 'repair'
   question: string
   canonicalQuestion: string
+  questionAliases: string[]
   answer: string
   metadata: Record<string, unknown>
   sourceFiles: string[]
@@ -196,46 +269,66 @@ function buildCanonicalQuestion(value: string, suffixes: string[]): string {
   return cleaned || value.trim()
 }
 
+function expandButtonSymbolTokens(value: string): string {
+  return value
+    .replace(/\b(channel|volume|ch|vol)\s*[+＋]\s*(?=(?:panel\s+)?(?:button|key)\b)/gi, '$1 plus ')
+    .replace(/\b(channel|volume|ch|vol)\s*[-−–—]\s*(?=(?:panel\s+)?(?:button|key)\b)/gi, '$1 minus ')
+}
+
 function normalizeQuestionKey(value: string): string {
-  return value.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, ' ').replace(/\s+/g, ' ').trim()
+  return expandButtonSymbolTokens(value).toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, ' ').replace(/\s+/g, ' ').trim()
 }
 
 function normalizeRetrievalText(value: string): string {
-  return value.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '').trim()
+  return expandButtonSymbolTokens(value).toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '').trim()
 }
 
 function normalizeAnswerKey(value: string): string {
   return normalizeWhitespace(value).toLowerCase()
 }
 
-function splitAnswerIntoChunks(answer: string): string[] {
-  const blocks = normalizeWhitespace(answer)
-    .split(/\n{2,}/)
-    .map((block) => block.trim())
-    .filter(Boolean)
-
-  return blocks.length > 0 ? blocks : [normalizeWhitespace(answer)]
-}
-
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex')
 }
 
-function inferChunkKind(sectionTitle: string, chunkText: string): string {
-  const combined = `${sectionTitle}\n${chunkText}`.toLowerCase()
-  if (/(步骤|路径|操作|进入|点击|打开|设置|step|path|click|open)/i.test(combined)) {
-    return 'steps'
-  }
-  if (/(注意|提示|温馨|warning|note|tip)/i.test(combined)) {
-    return 'note'
-  }
-  if (/(条件|适用|支持|限制|if|when|condition|support)/i.test(combined)) {
-    return 'condition'
-  }
-  if (/(定义|介绍|说明|是什么|definition|overview|intro)/i.test(combined)) {
-    return 'definition'
-  }
-  return 'faq'
+function stableArtifactId(prefix: string, parts: Record<string, unknown>): string {
+  return `${prefix}_${sha256(JSON.stringify(parts)).slice(0, 19)}`
+}
+
+function buildStableParentId(input: {
+  profileKey: string
+  questionClean: string
+  scopeSignature: string
+  sourceRecordIds: string[]
+  recordKind: string
+}): string {
+  return stableArtifactId('p', {
+    profileKey: input.profileKey,
+    question: normalizeQuestionKey(input.questionClean),
+    scopeSignature: normalizeQuestionKey(input.scopeSignature),
+    sourceRecordIds: input.sourceRecordIds,
+    recordKind: input.recordKind,
+  })
+}
+
+function buildStableChunkId(parentId: string, chunkType: string, chunkOrder: number, chunkText: string): string {
+  return stableArtifactId('c', {
+    parentId,
+    chunkType,
+    chunkOrder,
+    chunkText: normalizeAnswerKey(chunkText),
+  })
+}
+
+function stringMetadata(metadata: Record<string, unknown>, key: string): string {
+  const value = metadata[key]
+  return typeof value === 'string' ? normalizeWhitespace(value) : ''
+}
+
+function metadataText(metadata: Record<string, unknown>, key: string): string {
+  const value = metadata[key]
+  if (value === undefined || value === null) return ''
+  return normalizeWhitespace(String(value))
 }
 
 function buildSourceSummary(input: BuildKnowledgeArtifactsInput): Record<string, unknown> {
@@ -258,6 +351,10 @@ function buildSourceSummary(input: BuildKnowledgeArtifactsInput): Record<string,
 function buildRiskPattern(keywords: string[]): RegExp | null {
   if (keywords.length === 0) return null
   return new RegExp(`\\b(${keywords.map(escapeRegex).join('|')})\\b`, 'i')
+}
+
+function findMatchedRiskKeywords(value: string, keywords: string[]): string[] {
+  return keywords.filter((keyword) => new RegExp(`\\b${escapeRegex(keyword)}\\b`, 'i').test(value))
 }
 
 function splitWorkbookSections(content: string): WorkbookSection[] {
@@ -307,7 +404,37 @@ function mergeWorkbookContinuationLines(lines: string[]): string[] {
 }
 
 function splitCells(row: string): string[] {
-  return row.split('|').map((cell) => cell.trim())
+  const cells: string[] = []
+  let current = ''
+  let escaping = false
+
+  for (const character of row) {
+    if (escaping) {
+      current += character === 'n' ? '\n' : character
+      escaping = false
+      continue
+    }
+
+    if (character === '\\') {
+      escaping = true
+      continue
+    }
+
+    if (character === '|') {
+      cells.push(current.trim())
+      current = ''
+      continue
+    }
+
+    current += character
+  }
+
+  if (escaping) {
+    current += '\\'
+  }
+
+  cells.push(current.trim())
+  return cells
 }
 
 function normalizeHeaderKey(value: string): string {
@@ -322,6 +449,16 @@ function isAnswerHeader(value: string): boolean {
   return /^(answer|a|response|voiceanswer|expvoiceanswer|answertext|答案|回复|话术)$/i.test(normalizeHeaderKey(value))
 }
 
+function isAlternativeSayingHeader(value: string): boolean {
+  return /^(alternativesaying|alternativequestion|alternative|alias|aliases|variant|variants|similarquestion|相似问法|相似问题|别名|问题变体)$/i.test(
+    normalizeHeaderKey(value),
+  )
+}
+
+function isDefaultAnswerHeader(value: string): boolean {
+  return /^(default|defalut|fallback|fallbackanswer|defaultanswer|通用|默认|默认答案|兜底答案)$/i.test(normalizeHeaderKey(value))
+}
+
 function isModelHeader(value: string): boolean {
   return /^(model|productmodel|deviceModel|devicemodel|sku|型号|产品型号)$/i.test(normalizeHeaderKey(value))
 }
@@ -334,12 +471,30 @@ function isSpecValueHeader(value: string): boolean {
   return /^(specvalue|value|answer|参数值|规格值|值)$/i.test(normalizeHeaderKey(value))
 }
 
+type SourceMetadataField = 'intent' | 'domain' | 'subject' | 'device' | 'product_model' | 'tags' | 'answer_type'
+
+function resolveSourceMetadataFieldFromHeader(value: string): SourceMetadataField | null {
+  const normalized = normalizeHeaderKey(value)
+  if (/^(intent|intenttype|userintent|questionintent|意图|用户意图|问题意图)$/.test(normalized)) return 'intent'
+  if (/^(domain|businessdomain|categorydomain|业务域|领域|业务领域)$/.test(normalized)) return 'domain'
+  if (/^(subject|topic|theme|faqsubject|主题|话题)$/.test(normalized)) return 'subject'
+  if (/^(device|devicetype|设备|设备类型)$/.test(normalized)) return 'device'
+  if (/^(productmodel|productmodelname|productsku|产品型号|型号字段)$/.test(normalized)) return 'product_model'
+  if (/^(tag|tags|label|labels|keyword|keywords|metadatatags|标签|关键词)$/.test(normalized)) return 'tags'
+  if (/^(answertype|response type|responsetype|faqtype|answercategory|答案类型|回答类型)$/.test(normalized)) return 'answer_type'
+  return null
+}
+
+function isSourceMetadataHeader(value: string): boolean {
+  return resolveSourceMetadataFieldFromHeader(value) !== null
+}
+
 function resolveScopeKeyFromHeader(value: string): string | null {
   const normalized = normalizeHeaderKey(value)
   if (/^(model|productmodel|devicemodel|sku|型号|产品型号)$/.test(normalized)) return 'productModel'
   if (/^(platform|os|system|平台|系统)$/.test(normalized)) return 'platform'
   if (/^(product|productcategory|category|品类|产品品类|产品)$/.test(normalized)) return 'productCategory'
-  if (/^(devicecategory|device|设备品类)$/.test(normalized)) return 'deviceCategory'
+  if (/^(devicecategory|设备品类)$/.test(normalized)) return 'deviceCategory'
   if (/^(region|market|地区|区域)$/.test(normalized)) return 'region'
   if (/^(channel|渠道)$/.test(normalized)) return 'channel'
   if (/^(appversion|version|应用版本|版本)$/.test(normalized)) return 'appVersion'
@@ -350,20 +505,50 @@ function findHeaderIndex(header: string[], predicate: (value: string) => boolean
   return header.findIndex((cell) => predicate(cell))
 }
 
+function findHeaderIndexes(header: string[], predicate: (value: string) => boolean): number[] {
+  return header
+    .map((cell, index) => ({ cell, index }))
+    .filter(({ cell }) => predicate(cell))
+    .map(({ index }) => index)
+}
+
+function getScopedAnswerMatrixColumnIndexes(header: string[], questionIndex: number): number[] {
+  return header
+    .map((cell, index) => ({ cell, index }))
+    .filter(({ cell, index }) => {
+      if (index === questionIndex) return false
+      if (!normalizeWhitespace(cell)) return false
+      if (isAlternativeSayingHeader(cell) || isDefaultAnswerHeader(cell) || isAnswerHeader(cell)) return false
+      if (isSourceMetadataHeader(cell)) return false
+      if (resolveScopeKeyFromHeader(cell)) return false
+      return true
+    })
+    .map(({ index }) => index)
+}
+
 function detectSheetLayout(sheetName: string, header: string[], rowCount: number): FaqSheetLayout {
   if (rowCount < 2) return 'unsupported'
 
   const questionIndex = findHeaderIndex(header, isQuestionHeader)
-  const answerIndexes = header
-    .map((cell, index) => ({ cell, index }))
-    .filter(({ cell }) => isAnswerHeader(cell))
-    .map(({ index }) => index)
+  const answerIndexes = findHeaderIndexes(header, isAnswerHeader)
+  const aliasIndexes = findHeaderIndexes(header, isAlternativeSayingHeader)
+  const defaultIndex = findHeaderIndex(header, isDefaultAnswerHeader)
   const modelIndex = findHeaderIndex(header, isModelHeader)
   const specTermIndex = findHeaderIndex(header, isSpecTermHeader)
   const specValueIndex = findHeaderIndex(header, isSpecValueHeader)
+  const scopedAnswerIndexes = questionIndex >= 0 ? getScopedAnswerMatrixColumnIndexes(header, questionIndex) : []
+  const sheetScope = inferScopeFromSheetName(sheetName)
+  const hasSheetScope = Object.values(sheetScope.scope).some((values) => values.length > 0)
 
   if (modelIndex >= 0 && specTermIndex >= 0 && specValueIndex >= 0) return 'spec_table'
-  if (questionIndex >= 0 && answerIndexes.length > 0 && inferScopeFromSheetName(sheetName).scope.productModel?.length) {
+  if (
+    questionIndex >= 0 &&
+    (aliasIndexes.length > 0 || defaultIndex >= 0) &&
+    (scopedAnswerIndexes.length > 0 || (defaultIndex >= 0 && answerIndexes.length === 0))
+  ) {
+    return 'scoped_answer_matrix'
+  }
+  if (questionIndex >= 0 && answerIndexes.length > 0 && hasSheetScope) {
     return 'sheet_scoped_faq'
   }
   if (questionIndex >= 0 && answerIndexes.length > 0) return 'faq_table'
@@ -373,12 +558,19 @@ function detectSheetLayout(sheetName: string, header: string[], rowCount: number
 }
 
 function addScopeValue(scope: ScopeMap, key: string, value: string | null | undefined): void {
-  const normalized = normalizeWhitespace(String(value ?? ''))
+  const normalized = key === 'productModel' ? normalizeProductModelValue(String(value ?? '')) : normalizeWhitespace(String(value ?? ''))
   if (!normalized) return
   const current = scope[key] ?? []
   if (!current.includes(normalized)) {
     scope[key] = [...current, normalized]
   }
+}
+
+function normalizeProductModelValue(value: string): string {
+  return normalizeWhitespace(value)
+    .replace(/^\s*(?:product\s*)?model\s*[-:：]\s*/i, '')
+    .replace(/^\s*(?:sku|型号|产品型号)\s*[-:：]\s*/i, '')
+    .trim()
 }
 
 function normalizePlatformValue(value: string): string {
@@ -425,6 +617,28 @@ function inferScopeFromVariantLabel(label: string): {
   return { scope, direct }
 }
 
+function inferScopeFromScopedAnswerColumn(label: string): {
+  scope: ScopeMap
+  direct: Array<{ key: string; value: string; source: string }>
+} {
+  const variantScope = inferScopeFromVariantLabel(label)
+  if (Object.keys(variantScope.scope).length > 0) {
+    return variantScope
+  }
+
+  const value = normalizeProductModelValue(label)
+  if (!value) {
+    return { scope: {}, direct: [] }
+  }
+
+  const scope: ScopeMap = {}
+  addScopeValue(scope, 'productModel', value)
+  return {
+    scope,
+    direct: [{ key: 'productModel', value, source: 'columnHeader' }],
+  }
+}
+
 function inferScopeFromSheetName(sheetName: string): {
   scope: ScopeMap
   direct: Array<{ key: string; value: string; source: string }>
@@ -436,9 +650,16 @@ function inferScopeFromSheetName(sheetName: string): {
 
   const modelMatch = /^\s*model\s*[-:：]\s*(.+)$/i.exec(sheetName)
   if (modelMatch?.[1]) {
-    const value = normalizeWhitespace(modelMatch[1])
+    const value = normalizeProductModelValue(modelMatch[1])
     addScopeValue(scope, 'productModel', value)
     direct.push({ key: 'productModel', value, source: 'sheetName' })
+  }
+
+  const platformMatch = /^\s*platform\s*[-:：]\s*(.+)$/i.exec(sheetName)
+  if (platformMatch?.[1]) {
+    const value = normalizePlatformValue(platformMatch[1])
+    addScopeValue(scope, 'platform', value)
+    direct.push({ key: 'platform', value, source: 'sheetName' })
   }
 
   if (/refrigerator/i.test(sheetName)) {
@@ -464,7 +685,9 @@ function extractRowScope(header: string[], cells: string[]): {
     const value = normalizeWhitespace(cells[index] ?? '')
     if (!value) continue
     const normalizedValue =
-      scopeKey === 'platform'
+      scopeKey === 'productModel'
+        ? normalizeProductModelValue(value)
+        : scopeKey === 'platform'
         ? normalizePlatformValue(value)
         : scopeKey === 'productCategory' || scopeKey === 'deviceCategory'
           ? normalizeProductCategoryValue(value)
@@ -475,6 +698,27 @@ function extractRowScope(header: string[], cells: string[]): {
   }
 
   return { scope, direct, raw }
+}
+
+function splitSourceMetadataList(value: string): string[] {
+  return value
+    .split(/[;,，、]/)
+    .map((item) => normalizeWhitespace(item))
+    .filter(Boolean)
+}
+
+function extractSourceMetadata(header: string[], cells: string[]): Record<string, unknown> {
+  const metadata: Record<string, unknown> = {}
+
+  for (const [index, headerCell] of header.entries()) {
+    const field = resolveSourceMetadataFieldFromHeader(headerCell)
+    if (!field) continue
+    const value = normalizeWhitespace(cells[index] ?? '')
+    if (!value || metadata[field]) continue
+    metadata[field] = field === 'tags' ? splitSourceMetadataList(value) : value
+  }
+
+  return metadata
 }
 
 function mergeScopes(...scopes: ScopeMap[]): ScopeMap {
@@ -499,6 +743,73 @@ function buildScopeSignature(scope: ScopeMap): string {
     .join('|')
 }
 
+const SCOPE_TERM_KEY_BY_SCOPE_KEY: Record<string, string> = {
+  appVersion: 'app_version',
+  deviceCategory: 'device_category',
+  productCategory: 'product_category',
+  productModel: 'product_model',
+}
+
+const SCOPE_TEXT_LABEL_BY_SCOPE_KEY: Record<string, string> = {
+  appVersion: 'app version',
+  channel: 'channel',
+  deviceCategory: 'device category',
+  platform: 'platform',
+  productCategory: 'product category',
+  productModel: 'product model',
+  region: 'region',
+}
+
+function snakeScopeKey(key: string): string {
+  return SCOPE_TERM_KEY_BY_SCOPE_KEY[key] ?? key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase()
+}
+
+function normalizeScopeTermValue(value: string): string {
+  return normalizeWhitespace(value)
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+}
+
+function buildScopeTerms(scope: ScopeMap): string[] {
+  return Object.keys(scope)
+    .sort()
+    .flatMap((key) =>
+      [...(scope[key] ?? [])]
+        .map((value) => normalizeScopeTermValue(value))
+        .filter(Boolean)
+        .sort()
+        .map((value) => `${snakeScopeKey(key)}:${value}`),
+    )
+}
+
+function buildScopeText(scope: ScopeMap): string {
+  const parts = Object.keys(scope)
+    .sort()
+    .flatMap((key) => {
+      const values = [...(scope[key] ?? [])].map(normalizeWhitespace).filter(Boolean)
+      if (values.length === 0) return []
+      const label = SCOPE_TEXT_LABEL_BY_SCOPE_KEY[key] ?? snakeScopeKey(key).replace(/_/g, ' ')
+      return [`Applicable ${label}: ${values.join(', ')}`]
+    })
+  return parts.join('; ')
+}
+
+function splitQuestionAliases(value: string): string[] {
+  return normalizeWhitespace(value)
+    .split(/\n|[;；]/)
+    .map((item) => normalizeWhitespace(item))
+    .filter(Boolean)
+}
+
+function uniqueStrings(values: string[]): string[] {
+  return [...new Set(values.map(normalizeWhitespace).filter(Boolean))]
+}
+
+function columnLabel(header: string[], index: number): string {
+  return normalizeWhitespace(header[index] ?? '') || `Column ${index + 1}`
+}
+
 function normalizeMappingLookupKey(value: string): string {
   return normalizeRetrievalText(value)
 }
@@ -514,6 +825,7 @@ function buildMappingLookup(records: KnowledgeScopeMappingRecord[] | undefined):
 }
 
 function normalizeScopeValueForKey(key: string, value: string): string {
+  if (key === 'productModel') return normalizeProductModelValue(value)
   if (key === 'platform') return normalizePlatformValue(value)
   if (key === 'productCategory' || key === 'deviceCategory') return normalizeProductCategoryValue(value)
   return normalizeWhitespace(value)
@@ -667,10 +979,12 @@ function buildSpreadsheetRecord(params: {
   document: Document
   section: WorkbookSection
   rowOffset: number
-  answerIndex?: number
+  answerIndex?: number | string
+  sourceRecordIdSuffix?: number | string
   extractionKind: StageRecord['extractionKind']
   question: string
   canonicalQuestion?: string
+  questionAliases?: string[]
   answer: string
   suffixes: string[]
   recordKind: string
@@ -690,6 +1004,7 @@ function buildSpreadsheetRecord(params: {
       sheetName: params.section.sheetName,
       sheetLayout: params.sheetLayout,
       rowIndex: params.rowOffset,
+      ...(typeof params.answerIndex === 'number' ? { answerColumnIndex: params.answerIndex + 1 } : {}),
       ...params.metadata,
     },
     scope: params.scope,
@@ -708,10 +1023,11 @@ function buildSpreadsheetRecord(params: {
       extractionKind: params.extractionKind,
       question: params.question,
       canonicalQuestion: params.canonicalQuestion ?? buildCanonicalQuestion(params.question, params.suffixes),
+      questionAliases: params.questionAliases ?? [],
       answer: params.answer,
       metadata: scoped.metadata,
       sourceFiles: [params.document.name],
-      sourceRecordIds: [buildRecordId(params.document.id, ['sheet', params.section.sheetName, params.rowOffset])],
+      sourceRecordIds: [buildRecordId(params.document.id, ['sheet', params.section.sheetName, params.rowOffset, params.sourceRecordIdSuffix])],
       routeStatus: 'include',
       reviewStatus: 'approved',
       recordKind: params.recordKind,
@@ -762,11 +1078,12 @@ function extractSpreadsheetRows(
 
       for (const [offset, row] of section.rows.slice(1).entries()) {
         const cells = splitCells(row)
-        const model = normalizeWhitespace(cells[modelIndex] ?? '')
+        const model = normalizeProductModelValue(cells[modelIndex] ?? '')
         const specTerm = normalizeWhitespace(cells[specTermIndex] ?? '')
         const answer = normalizeWhitespace(cells[specValueIndex] ?? '')
         if (!model || !specTerm || !answer) continue
 
+        const sourceMetadata = extractSourceMetadata(header, cells)
         const rowScope = extractRowScope(header, cells)
         if (!rowScope.scope.productModel?.includes(model)) {
           addScopeValue(rowScope.scope, 'productModel', model)
@@ -786,7 +1103,10 @@ function extractSpreadsheetRows(
           recordKind: 'spec_table_record',
           sheetLayout: layout,
           metadata: {
+            ...sourceMetadata,
             specTerm,
+            answerColumn: columnLabel(header, specValueIndex),
+            answerColumnIndex: specValueIndex + 1,
           },
           scope,
           directScope,
@@ -804,12 +1124,11 @@ function extractSpreadsheetRows(
       continue
     }
 
-    if (layout === 'faq_table' || layout === 'sheet_scoped_faq') {
+    if (layout === 'scoped_answer_matrix') {
       const questionIndex = findHeaderIndex(header, isQuestionHeader)
-      const answerIndexes = header
-        .map((cell, index) => ({ cell, index }))
-        .filter(({ cell }) => isAnswerHeader(cell))
-        .map(({ index }) => index)
+      const aliasIndexes = findHeaderIndexes(header, isAlternativeSayingHeader)
+      const defaultIndex = findHeaderIndex(header, isDefaultAnswerHeader)
+      const answerIndexes = getScopedAnswerMatrixColumnIndexes(header, questionIndex)
       const sheetScope = inferScopeFromSheetName(section.sheetName)
 
       for (const [offset, row] of section.rows.slice(1).entries()) {
@@ -817,6 +1136,125 @@ function extractSpreadsheetRows(
         const question = normalizeWhitespace(cells[questionIndex] ?? '')
         if (!question) continue
 
+        const rowOffset = offset + 2
+        const questionAliases = uniqueStrings(
+          aliasIndexes.flatMap((aliasIndex) => splitQuestionAliases(cells[aliasIndex] ?? '')),
+        )
+        const defaultAnswer = defaultIndex >= 0 ? normalizeWhitespace(cells[defaultIndex] ?? '') : ''
+        const sourceMetadata = extractSourceMetadata(header, cells)
+        const rowScope = extractRowScope(header, cells)
+        const scopedAnswers = answerIndexes
+          .map((answerIndex) => {
+            const answer = normalizeWhitespace(cells[answerIndex] ?? '')
+            const variantLabel = normalizeWhitespace(header[answerIndex] ?? '')
+            return { answerIndex, answer, variantLabel }
+          })
+          .filter((item) => item.answer)
+
+        if (scopedAnswers.length > 0) {
+          for (const scopedAnswer of scopedAnswers) {
+            const variantScope = inferScopeFromScopedAnswerColumn(scopedAnswer.variantLabel)
+            const scope = mergeScopes(sheetScope.scope, rowScope.scope, variantScope.scope)
+            const directScope = [...sheetScope.direct, ...rowScope.direct, ...variantScope.direct]
+            const answerColumn = scopedAnswer.variantLabel || `Column ${scopedAnswer.answerIndex + 1}`
+
+            const built = buildSpreadsheetRecord({
+              document,
+              section,
+              rowOffset,
+              answerIndex: answerColumn,
+              sourceRecordIdSuffix: answerColumn,
+              extractionKind: 'scoped_answer_matrix',
+              question,
+              questionAliases,
+              answer: scopedAnswer.answer,
+              suffixes,
+              recordKind: 'explicit_spreadsheet_faq',
+              sheetLayout: layout,
+              metadata: {
+                ...sourceMetadata,
+                variantLabel: answerColumn,
+                answerColumn,
+                answerColumnIndex: scopedAnswer.answerIndex + 1,
+                answerSource: 'scope_column',
+                defaultAnswerPreview: defaultAnswer || undefined,
+                defaultAnswerColumn: defaultAnswer ? columnLabel(header, defaultIndex) : undefined,
+                defaultAnswerColumnIndex: defaultAnswer ? defaultIndex + 1 : undefined,
+              },
+              scope,
+              directScope,
+              scopeRaw: {
+                ...sheetScope.raw,
+                rowScope: rowScope.raw,
+                variantLabel: answerColumn,
+                answerColumn,
+                answerColumnIndex: scopedAnswer.answerIndex + 1,
+              },
+              mappingLookup,
+              mappingVersionId,
+            })
+            records.push(built.record)
+            scopeDiagnostics.push(...built.scopeDiagnostics)
+          }
+
+          continue
+        }
+
+        if (defaultAnswer) {
+          const built = buildSpreadsheetRecord({
+            document,
+            section,
+            rowOffset,
+            answerIndex: 'default',
+            sourceRecordIdSuffix: 'default',
+            extractionKind: 'scoped_answer_matrix',
+            question,
+            questionAliases,
+            answer: defaultAnswer,
+            suffixes,
+            recordKind: 'explicit_spreadsheet_faq',
+            sheetLayout: layout,
+            metadata: {
+              ...sourceMetadata,
+              variantLabel: 'default',
+              answerColumn: 'default',
+              answerColumnIndex: defaultIndex + 1,
+              answerSource: 'default_only',
+            },
+            scope: {},
+            directScope: [],
+            scopeRaw: {
+              sheetName: section.sheetName,
+              variantLabel: 'default',
+              answerColumn: 'default',
+              answerColumnIndex: defaultIndex + 1,
+            },
+            mappingLookup,
+            mappingVersionId: undefined,
+          })
+          records.push(built.record)
+          scopeDiagnostics.push(...built.scopeDiagnostics)
+        }
+      }
+
+      continue
+    }
+
+    if (layout === 'faq_table' || layout === 'sheet_scoped_faq') {
+      const questionIndex = findHeaderIndex(header, isQuestionHeader)
+      const answerIndexes = findHeaderIndexes(header, isAnswerHeader)
+      const aliasIndexes = findHeaderIndexes(header, isAlternativeSayingHeader)
+      const sheetScope = inferScopeFromSheetName(section.sheetName)
+
+      for (const [offset, row] of section.rows.slice(1).entries()) {
+        const cells = splitCells(row)
+        const question = normalizeWhitespace(cells[questionIndex] ?? '')
+        if (!question) continue
+        const questionAliases = uniqueStrings(
+          aliasIndexes.flatMap((aliasIndex) => splitQuestionAliases(cells[aliasIndex] ?? '')),
+        )
+
+        const sourceMetadata = extractSourceMetadata(header, cells)
         const rowScope = extractRowScope(header, cells)
         const scope = mergeScopes(sheetScope.scope, rowScope.scope)
         const directScope = [...sheetScope.direct, ...rowScope.direct]
@@ -833,10 +1271,15 @@ function extractSpreadsheetRows(
             answerIndex,
             extractionKind: 'table_row',
             question,
+            questionAliases,
             suffixes,
             recordKind: 'explicit_spreadsheet_faq',
             sheetLayout: layout,
-            metadata: {},
+            metadata: {
+              ...sourceMetadata,
+              answerColumn: columnLabel(header, answerIndex),
+              answerColumnIndex: answerIndex + 1,
+            },
             scope,
             directScope,
             scopeRaw: {
@@ -856,7 +1299,17 @@ function extractSpreadsheetRows(
 
     if (layout === 'faq_matrix') {
       const questionIndex = findHeaderIndex(header, isQuestionHeader)
-      const answerIndexes = header.map((_, index) => index).filter((index) => index !== questionIndex)
+      const answerIndexes = header
+        .map((cell, index) => ({ cell, index }))
+        .filter(({ cell, index }) => {
+          if (index === questionIndex) return false
+          if (!normalizeWhitespace(cell)) return false
+          if (isAlternativeSayingHeader(cell) || isDefaultAnswerHeader(cell) || isAnswerHeader(cell)) return false
+          if (isSourceMetadataHeader(cell)) return false
+          if (resolveScopeKeyFromHeader(cell)) return false
+          return true
+        })
+        .map(({ index }) => index)
       const sheetScope = inferScopeFromSheetName(section.sheetName)
 
       for (const [offset, row] of section.rows.slice(1).entries()) {
@@ -864,6 +1317,7 @@ function extractSpreadsheetRows(
         const question = normalizeWhitespace(cells[questionIndex] ?? '')
         if (!question) continue
 
+        const sourceMetadata = extractSourceMetadata(header, cells)
         const rowScope = extractRowScope(header, cells)
 
         for (const answerIndex of answerIndexes) {
@@ -887,7 +1341,10 @@ function extractSpreadsheetRows(
             recordKind: 'explicit_spreadsheet_faq',
             sheetLayout: layout,
             metadata: {
+              ...sourceMetadata,
               variantLabel: variantLabel || undefined,
+              answerColumn: variantLabel || `Column ${answerIndex + 1}`,
+              answerColumnIndex: answerIndex + 1,
             },
             scope,
             directScope,
@@ -895,6 +1352,8 @@ function extractSpreadsheetRows(
               ...sheetScope.raw,
               rowScope: rowScope.raw,
               variantLabel: variantLabel || undefined,
+              answerColumn: variantLabel || `Column ${answerIndex + 1}`,
+              answerColumnIndex: answerIndex + 1,
             },
             mappingLookup,
             mappingVersionId,
@@ -925,7 +1384,10 @@ function extractSpreadsheetRows(
         suffixes,
         recordKind: 'explicit_spreadsheet_faq',
         sheetLayout: 'faq_table',
-        metadata: {},
+        metadata: {
+          answerColumn: 'Column 2+',
+          answerColumnIndex: 2,
+        },
         scope: sheetScope.scope,
         directScope: sheetScope.direct,
         scopeRaw: sheetScope.raw,
@@ -959,6 +1421,7 @@ function extractTextQuestionAnswerPairs(document: Document, suffixes: string[]):
       extractionKind: 'explicit_qa',
       question,
       canonicalQuestion: buildCanonicalQuestion(question, suffixes),
+      questionAliases: [],
       answer,
       metadata: {
         sourceType: 'document',
@@ -992,6 +1455,7 @@ function extractTextQuestionAnswerPairs(document: Document, suffixes: string[]):
       extractionKind: 'composite_doc',
       question,
       canonicalQuestion: buildCanonicalQuestion(question, suffixes),
+      questionAliases: [],
       answer: content,
       metadata: {
         sourceType: 'document',
@@ -1051,6 +1515,7 @@ function buildRawRecords(
       extractionKind: 'manual',
       question,
       canonicalQuestion: buildCanonicalQuestion(question, suffixes),
+      questionAliases: [],
       answer,
       metadata: {
         sourceType: 'manual',
@@ -1081,6 +1546,7 @@ function buildRawRecords(
       extractionKind: 'repair',
       question,
       canonicalQuestion: buildCanonicalQuestion(question, suffixes),
+      questionAliases: [],
       answer: '',
       metadata: {
         sourceType: 'repair',
@@ -1112,6 +1578,7 @@ function cleanRecords(records: StageRecord[], suffixes: string[]): StageRecord[]
         record.extractionKind === 'spec_table'
           ? normalizeWhitespace(record.canonicalQuestion || record.question)
           : buildCanonicalQuestion(record.canonicalQuestion || record.question, suffixes),
+      questionAliases: uniqueStrings(record.questionAliases ?? []),
       answer: normalizeWhitespace(record.answer),
     }))
     .filter((record) => {
@@ -1121,7 +1588,7 @@ function cleanRecords(records: StageRecord[], suffixes: string[]): StageRecord[]
     })
 }
 
-function routeRecords(records: StageRecord[], riskPattern: RegExp | null): StageRecord[] {
+function routeRecords(records: StageRecord[], riskPattern: RegExp | null, riskKeywords: string[]): StageRecord[] {
   return records.map((record) => {
     if (record.sourceType === 'repair') {
       return {
@@ -1140,14 +1607,19 @@ function routeRecords(records: StageRecord[], riskPattern: RegExp | null): Stage
       }
     }
 
-    const isHighRisk = riskPattern ? riskPattern.test(`${record.question}\n${record.answer}`) : false
+    const riskText = `${record.question}\n${record.answer}`
+    const isHighRisk = riskPattern ? riskPattern.test(riskText) : false
     if (isHighRisk) {
+      const matchedKeywords = findMatchedRiskKeywords(riskText, riskKeywords)
       return {
         ...record,
         isHighRisk: true,
         routeStatus: 'high_risk',
         reviewStatus: 'pending',
-        riskReason: 'Matched generic high-risk policy keywords',
+        riskReason:
+          matchedKeywords.length > 0
+            ? `Matched high-risk keywords: ${matchedKeywords.join(', ')}`
+            : 'Matched generic high-risk policy keywords',
       }
     }
 
@@ -1324,6 +1796,65 @@ function mergeRecords(records: StageRecord[]): { mergedRecords: StageRecord[]; c
   return { mergedRecords, conflictRecords }
 }
 
+function buildDefaultSourceRecordId(record: StageRecord): string {
+  const sheetName = metadataText(record.metadata, 'sheetName')
+  const rowIndex = metadataText(record.metadata, 'rowIndex')
+  const defaultAnswerColumn = metadataText(record.metadata, 'defaultAnswerColumn') || 'default'
+  if (sheetName && rowIndex) {
+    return `${record.sourceDocumentId}:sheet:${sheetName}:${rowIndex}:${defaultAnswerColumn}`
+  }
+  return `${record.id}:default`
+}
+
+function buildDefaultScopeConflictRecords(records: StageRecord[]): StageRecord[] {
+  const conflicts: StageRecord[] = []
+
+  for (const record of records) {
+    if (record.routeStatus !== 'include') continue
+    if (metadataText(record.metadata, 'answerSource') !== 'scope_column') continue
+
+    const defaultAnswer = metadataText(record.metadata, 'defaultAnswerPreview')
+    if (!defaultAnswer) continue
+    if (normalizeAnswerKey(defaultAnswer) === normalizeAnswerKey(record.answer)) continue
+
+    const defaultSourceRecordId = buildDefaultSourceRecordId(record)
+    const conflictHash = sha256(`${defaultSourceRecordId}:${record.id}:${record.answer}`).slice(0, 12)
+    const scopedAnswerColumn = metadataText(record.metadata, 'answerColumn')
+    const scopedAnswerColumnIndex = metadataText(record.metadata, 'answerColumnIndex')
+    const defaultAnswerColumn = metadataText(record.metadata, 'defaultAnswerColumn') || 'default'
+    const defaultAnswerColumnIndex = metadataText(record.metadata, 'defaultAnswerColumnIndex')
+
+    conflicts.push({
+      ...record,
+      id: `${defaultSourceRecordId}:default_scope_conflict:${conflictHash}`,
+      answer: defaultAnswer,
+      metadata: {
+        ...record.metadata,
+        variantLabel: defaultAnswerColumn,
+        answerColumn: defaultAnswerColumn,
+        answerColumnIndex: defaultAnswerColumnIndex || undefined,
+        answerSource: 'default_scope_conflict',
+        defaultAnswerPreview: defaultAnswer,
+        conflictingAnswerSource: 'scope_column',
+        conflictingAnswer: record.answer,
+        conflictingAnswerPreview: record.answer.slice(0, 240),
+        conflictingAnswerColumn: scopedAnswerColumn || undefined,
+        conflictingAnswerColumnIndex: scopedAnswerColumnIndex || undefined,
+        conflictingSourceRecordIds: record.sourceRecordIds,
+      },
+      sourceRecordIds: [...new Set([defaultSourceRecordId, ...record.sourceRecordIds])],
+      reviewStatus: 'blocked',
+      recordKind: 'default_scope_conflict',
+      isHighRisk: false,
+      riskReason: '',
+      blockedReason: 'Default answer differs from a scoped answer for the same matrix row',
+      pendingReason: '',
+    })
+  }
+
+  return conflicts
+}
+
 function gateRecords(records: StageRecord[]): { approvedRecords: StageRecord[]; pendingRecords: StageRecord[] } {
   const approvedRecords: StageRecord[] = []
   const pendingRecords: StageRecord[] = []
@@ -1352,29 +1883,104 @@ function buildParentsAndChunks(records: StageRecord[], profileKey: string): {
   chunks: KnowledgeArtifactChunkRecord[]
 } {
   const parents: KnowledgeArtifactParentRecord[] = records.map((record) => {
-    const parentId = nanoid()
-    const questionNormalized = normalizeRetrievalText(record.canonicalQuestion)
-    const questionSignature = normalizeQuestionKey(record.canonicalQuestion)
-    const sourceParentQuestions = [record.canonicalQuestion || record.question].filter(Boolean)
+    const questionRaw = record.question
+    const questionClean = record.canonicalQuestion || record.question
+    const questionNormalized = normalizeRetrievalText(questionClean)
+    const questionSignature = normalizeQuestionKey(questionClean)
+    const sourceQuestionAliases = uniqueStrings(record.questionAliases ?? [])
+    const questionAliases = uniqueStrings([
+      ...sourceQuestionAliases,
+      ...buildQuestionAliasTypoVariants(questionClean, sourceQuestionAliases),
+    ])
+    const questionAliasSignatures = uniqueStrings(questionAliases.map(normalizeQuestionKey))
+    const questionStrongPhrases = buildQuestionStrongPhrases(questionClean, questionAliases)
+    const questionStrongPhraseSignatures = buildQuestionStrongPhraseSignatures(questionStrongPhrases)
+    const sourceParentQuestions = uniqueStrings([questionClean, ...questionAliases])
     const isExactFaq = record.structureType === 'explicit_faq'
     const scope = (record.metadata.scope && typeof record.metadata.scope === 'object' ? record.metadata.scope : {}) as ScopeMap
     const scopeSignature = typeof record.metadata.scopeSignature === 'string' ? record.metadata.scopeSignature : buildScopeSignature(scope)
+    const parentId = buildStableParentId({
+      profileKey,
+      questionClean,
+      scopeSignature,
+      sourceRecordIds: record.sourceRecordIds,
+      recordKind: record.recordKind,
+    })
+    const scopeTerms = buildScopeTerms(scope)
+    const scopeText = buildScopeText(scope)
+    const enrichedMetadata = enrichKnowledgeMetadata({
+      question: questionClean,
+      answer: record.answer,
+      existingMetadata: record.metadata,
+      scope,
+    })
+    const intent = stringMetadata(enrichedMetadata, 'intent')
+    const subject = stringMetadata(enrichedMetadata, 'subject')
+    const device = stringMetadata(enrichedMetadata, 'device')
+    const domain = stringMetadata(enrichedMetadata, 'domain')
+    const answerType = classifyKnowledgeAnswerType({
+      question: questionClean,
+      questionAliases,
+      sourceParentQuestions,
+      answer: record.answer,
+      existingMetadata: enrichedMetadata,
+    })
+    const metadataEnrichmentFields = Array.isArray(enrichedMetadata.metadataEnrichmentFields)
+      ? uniqueStrings([...enrichedMetadata.metadataEnrichmentFields.filter((item): item is string => typeof item === 'string'), 'answer_type'])
+      : ['answer_type']
     return {
       id: parentId,
-      question: record.question,
-      question_clean: record.canonicalQuestion,
+      doc_id: parentId,
+      question: questionRaw,
+      question_raw: questionRaw,
+      question_clean: questionClean,
+      question_normalized: questionNormalized,
+      question_signature: questionSignature,
+      question_strong_phrases: questionStrongPhrases,
+      question_strong_phrase_signatures: questionStrongPhraseSignatures,
       answer: record.answer,
-      question_aliases: [],
+      answer_raw: record.answer,
+      answer_clean: record.answer,
+      question_aliases: questionAliases,
+      question_alias_signatures: questionAliasSignatures,
+      scope_terms: scopeTerms,
+      scope_text: scopeText,
+      intent,
+      subject,
+      device,
+      domain,
+      ...answerType,
+      source_parent_questions: sourceParentQuestions,
+      is_exact_faq: isExactFaq,
       metadata: {
-        ...record.metadata,
+        ...enrichedMetadata,
+        intent,
+        subject,
+        device,
+        domain,
         profileKey,
+        question_normalized: questionNormalized,
         questionNormalized,
+        question_signature: questionSignature,
         questionSignature,
-        questionAliasSignatures: [],
+        question_strong_phrases: questionStrongPhrases,
+        questionStrongPhrases: questionStrongPhrases,
+        question_strong_phrase_signatures: questionStrongPhraseSignatures,
+        questionStrongPhraseSignatures: questionStrongPhraseSignatures,
+        question_aliases: questionAliases,
+        questionAliases,
+        question_alias_signatures: questionAliasSignatures,
+        questionAliasSignatures: questionAliasSignatures,
+        source_parent_questions: sourceParentQuestions,
         sourceParentQuestions,
+        is_exact_faq: isExactFaq,
         isExactFaq,
+        ...answerType,
+        metadataEnrichmentFields,
         scope,
         scopeSignature,
+        scope_terms: scopeTerms,
+        scope_text: scopeText,
         scopeSource: record.metadata.scopeSource ?? {
           direct: [],
           mappingVersionId: null,
@@ -1392,40 +1998,251 @@ function buildParentsAndChunks(records: StageRecord[], profileKey: string): {
     }
   })
 
-  const chunks: KnowledgeArtifactChunkRecord[] = parents.flatMap((parent) =>
-    splitAnswerIntoChunks(parent.answer).map((chunkText, index) => {
-      const sectionTitle = index === 0 ? '概述' : `补充 ${index + 1}`
-      const scopeSignature = typeof parent.metadata.scopeSignature === 'string' ? parent.metadata.scopeSignature : ''
-      const scopeLine = scopeSignature ? `适用范围：${scopeSignature}\n` : ''
+  const chunks: KnowledgeArtifactChunkRecord[] = parents.flatMap((parent) => {
+    const answerChunks = splitKnowledgeAnswerIntoChunks(parent.answer)
+    const answerPreview = buildAnswerPreview(parent.answer_clean)
+    const embeddingText = buildDeliveryEmbeddingText({
+      question: parent.question_clean,
+      questionAliases: parent.question_aliases,
+      scopeText: parent.scope_text,
+      scopeTerms: parent.scope_terms,
+      answerClean: parent.answer_clean,
+    })
+    const tokenizedText = buildDeliveryTokenizedText({
+      question: parent.question_clean,
+      questionAliases: parent.question_aliases,
+      scopeText: parent.scope_text,
+      answerPreview,
+    })
+    const questionChunkId = buildStableChunkId(parent.id, 'question', 0, parent.question_clean)
+    const scopeSignature = typeof parent.metadata.scopeSignature === 'string' ? parent.metadata.scopeSignature : ''
+    const questionChunk: KnowledgeArtifactChunkRecord = {
+      id: questionChunkId,
+      chunk_id: questionChunkId,
+      doc_id: parent.doc_id,
+      parent_id: parent.id,
+      chunk_order: 0,
+      section_title: 'Question',
+      chunk_text: parent.question_clean,
+      context_text: '',
+      embedding_text: embeddingText,
+      tokenized_text: tokenizedText,
+      answer_preview: answerPreview,
+      chunk_type: 'question',
+      question_raw: parent.question_raw,
+      question_clean: parent.question_clean,
+      question_normalized: parent.question_normalized,
+      question_signature: parent.question_signature,
+      question_strong_phrases: parent.question_strong_phrases,
+      question_strong_phrase_signatures: parent.question_strong_phrase_signatures,
+      question_aliases: parent.question_aliases,
+      question_alias_signatures: parent.question_alias_signatures,
+      scope_terms: parent.scope_terms,
+      scope_text: parent.scope_text,
+      intent: parent.intent,
+      subject: parent.subject,
+      device: parent.device,
+      domain: parent.domain,
+      answer_type: parent.answer_type,
+      answer_type_source: parent.answer_type_source,
+      answer_type_confidence: parent.answer_type_confidence,
+      answer_type_reason: parent.answer_type_reason,
+      answer_type_review_required: parent.answer_type_review_required,
+      source_files: parent.source_files,
+      source_record_ids: parent.source_record_ids,
+      source_parent_questions: parent.source_parent_questions,
+      record_kind: parent.record_kind,
+      is_exact_faq: parent.is_exact_faq,
+      metadata: {
+        ...parent.metadata,
+        question: parent.question_clean,
+        question_aliases: parent.question_aliases,
+        questionAliases: parent.question_aliases,
+        question_strong_phrases: parent.question_strong_phrases,
+        questionStrongPhrases: parent.question_strong_phrases,
+        question_strong_phrase_signatures: parent.question_strong_phrase_signatures,
+        questionStrongPhraseSignatures: parent.question_strong_phrase_signatures,
+        scope: parent.metadata.scope,
+        scopeSignature,
+        scopeSource: parent.metadata.scopeSource,
+        scope_terms: parent.scope_terms,
+        scope_text: parent.scope_text,
+        answer_preview: answerPreview,
+        answerPreview,
+        answer_type: parent.answer_type,
+        answer_type_source: parent.answer_type_source,
+        answer_type_confidence: parent.answer_type_confidence,
+        answer_type_reason: parent.answer_type_reason,
+        answer_type_review_required: parent.answer_type_review_required,
+        is_exact_faq: parent.is_exact_faq,
+        chunkKind: 'question',
+        chunk_kind: 'question',
+        chunkRole: 'question',
+        chunk_role: 'question',
+        chunkIndex: 0,
+        chunk_index: 0,
+        chunkTotal: answerChunks.length + 1,
+        chunk_total: answerChunks.length + 1,
+        section_title: 'Question',
+        context_text: '',
+        contextText: '',
+      },
+    }
+    const answerChunkRecords = answerChunks.map((chunkPart, index): KnowledgeArtifactChunkRecord => {
+      const chunkOrder = index + 1
+      const chunkId = buildStableChunkId(parent.id, 'answer', chunkOrder, chunkPart.text)
+      const sectionTitle = index === 0 ? 'Overview' : `Additional ${index + 1}`
       return {
-        id: nanoid(),
+        id: chunkId,
+        chunk_id: chunkId,
+        doc_id: parent.doc_id,
         parent_id: parent.id,
-        chunk_order: index + 1,
+        chunk_order: chunkOrder,
         section_title: sectionTitle,
-        chunk_text: chunkText,
-        embedding_text: `主问题：${parent.question_clean}\n${scopeLine}分段标题：${sectionTitle}\n答案片段：${chunkText}\n标准答案：${parent.answer}`,
+        chunk_text: chunkPart.text,
+        context_text: chunkPart.contextText,
+        embedding_text: embeddingText,
+        tokenized_text: tokenizedText,
+        answer_preview: answerPreview,
         chunk_type: 'answer',
+        question_raw: parent.question_raw,
+        question_clean: parent.question_clean,
+        question_normalized: parent.question_normalized,
+        question_signature: parent.question_signature,
+        question_strong_phrases: parent.question_strong_phrases,
+        question_strong_phrase_signatures: parent.question_strong_phrase_signatures,
+        question_aliases: parent.question_aliases,
+        question_alias_signatures: parent.question_alias_signatures,
+        scope_terms: parent.scope_terms,
+        scope_text: parent.scope_text,
+        intent: parent.intent,
+        subject: parent.subject,
+        device: parent.device,
+        domain: parent.domain,
+        answer_type: parent.answer_type,
+        answer_type_source: parent.answer_type_source,
+        answer_type_confidence: parent.answer_type_confidence,
+        answer_type_reason: parent.answer_type_reason,
+        answer_type_review_required: parent.answer_type_review_required,
+        source_files: parent.source_files,
+        source_record_ids: parent.source_record_ids,
+        source_parent_questions: parent.source_parent_questions,
+        record_kind: parent.record_kind,
+        is_exact_faq: parent.is_exact_faq,
         metadata: {
           ...parent.metadata,
           question: parent.question_clean,
+          question_aliases: parent.question_aliases,
           questionAliases: parent.question_aliases,
+          question_strong_phrases: parent.question_strong_phrases,
+          questionStrongPhrases: parent.question_strong_phrases,
+          question_strong_phrase_signatures: parent.question_strong_phrase_signatures,
+          questionStrongPhraseSignatures: parent.question_strong_phrase_signatures,
           scope: parent.metadata.scope,
           scopeSignature,
           scopeSource: parent.metadata.scopeSource,
-          chunkKind: inferChunkKind(sectionTitle, chunkText),
+          scope_terms: parent.scope_terms,
+          scope_text: parent.scope_text,
+          answer_type: parent.answer_type,
+          answer_type_source: parent.answer_type_source,
+          answer_type_confidence: parent.answer_type_confidence,
+          answer_type_reason: parent.answer_type_reason,
+          answer_type_review_required: parent.answer_type_review_required,
+          is_exact_faq: parent.is_exact_faq,
+          chunkKind: 'answer',
+          chunk_kind: 'answer',
           chunkRole: 'answer',
+          chunk_role: 'answer',
           chunkIndex: index + 1,
-          chunkTotal: splitAnswerIntoChunks(parent.answer).length,
+          chunk_index: index + 1,
+          chunkTotal: answerChunks.length,
+          chunk_total: answerChunks.length,
+          section_title: sectionTitle,
+          context_text: chunkPart.contextText,
+          contextText: chunkPart.contextText,
+          answer_preview: answerPreview,
+          answerPreview,
         },
       }
-    }),
-  )
+    })
+
+    return [questionChunk, ...answerChunkRecords]
+  })
 
   return { parents, chunks }
 }
 
-function stageArtifactRows(records: StageRecord[]): Array<Record<string, unknown>> {
-  return records.map((record) => ({
+const STAGE_ARTIFACT_SAMPLE_LIMIT = 50
+
+const MANIFEST_METADATA_KEYS = [
+  'sourceType',
+  'documentId',
+  'documentType',
+  'sheetName',
+  'sheetLayout',
+  'rowIndex',
+  'variantLabel',
+  'answerColumn',
+  'answerColumnIndex',
+  'answerSource',
+  'defaultAnswerPreview',
+  'defaultAnswerColumn',
+  'defaultAnswerColumnIndex',
+  'conflictingAnswerSource',
+  'conflictingAnswer',
+  'conflictingAnswerPreview',
+  'conflictingAnswerColumn',
+  'conflictingAnswerColumnIndex',
+  'conflictingSourceRecordIds',
+  'scope',
+  'scopeSignature',
+  'scopeSource',
+  'scope_terms',
+  'scope_text',
+  'intent',
+  'subject',
+  'device',
+  'domain',
+  'question_normalized',
+  'questionNormalized',
+  'question_signature',
+  'questionSignature',
+  'question_strong_phrases',
+  'questionStrongPhrases',
+  'question_strong_phrase_signatures',
+  'questionStrongPhraseSignatures',
+  'question_aliases',
+  'questionAliases',
+  'question_alias_signatures',
+  'questionAliasSignatures',
+  'source_parent_questions',
+  'sourceParentQuestions',
+  'is_exact_faq',
+  'isExactFaq',
+  'answer_type',
+  'answer_type_source',
+  'answer_type_confidence',
+  'answer_type_reason',
+  'answer_type_review_required',
+  'metadataSource',
+] as const
+
+function manifestMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
+  const output: Record<string, unknown> = {}
+  for (const key of MANIFEST_METADATA_KEYS) {
+    if (metadata[key] !== undefined) {
+      output[key] = metadata[key]
+    }
+  }
+  return output
+}
+
+function stageArtifactRows(
+  records: StageRecord[],
+  options: { includeAnswer?: boolean; limit?: number } = {},
+): Array<Record<string, unknown>> {
+  const limit = options.limit ?? STAGE_ARTIFACT_SAMPLE_LIMIT
+  return records.slice(0, limit).map((record) => ({
     id: record.id,
     sourceDocumentId: record.sourceDocumentId,
     sourceDocumentName: record.sourceDocumentName,
@@ -1438,13 +2255,28 @@ function stageArtifactRows(records: StageRecord[]): Array<Record<string, unknown
     reviewStatus: record.reviewStatus,
     recordKind: record.recordKind,
     structureType: record.structureType,
-    metadata: record.metadata,
+    ...(options.includeAnswer ? { answer: record.answer } : {}),
+    metadata: manifestMetadata(record.metadata),
     sourceFiles: record.sourceFiles,
     sourceRecordIds: record.sourceRecordIds,
     riskReason: record.riskReason,
     blockedReason: record.blockedReason,
     pendingReason: record.pendingReason,
   }))
+}
+
+function reviewArtifactRows(records: StageRecord[]): Array<Record<string, unknown>> {
+  return stageArtifactRows(records, { includeAnswer: true, limit: records.length })
+}
+
+function reviewQueueRows(records: StageRecord[], reasonForRecord: (record: StageRecord) => string): Array<Record<string, unknown>> {
+  return reviewArtifactRows(records).map((row, index) => {
+    const record = records[index]
+    return {
+      ...row,
+      reason: record ? reasonForRecord(record) : '',
+    }
+  })
 }
 
 export function buildKnowledgeArtifacts(input: BuildKnowledgeArtifactsInput): BuildKnowledgeArtifactsResult {
@@ -1461,7 +2293,7 @@ export function buildKnowledgeArtifacts(input: BuildKnowledgeArtifactsInput): Bu
   input.onStageChange?.('stage2_raw_records')
   const cleanedRecords = cleanRecords(rawRecords, profile.canonicalSuffixes)
   input.onStageChange?.('stage3_cleaned_records')
-  const routedRecords = routeRecords(cleanedRecords, riskPattern)
+  const routedRecords = routeRecords(cleanedRecords, riskPattern, profile.riskKeywords)
   input.onStageChange?.('stage4_routing')
   const structuredRecords = structureRecords(routedRecords)
   input.onStageChange?.('stage5_structure')
@@ -1469,7 +2301,9 @@ export function buildKnowledgeArtifacts(input: BuildKnowledgeArtifactsInput): Bu
   input.onStageChange?.('stage6_promotion')
 
   const mergeCandidates = promotedRecords.filter((record) => record.routeStatus !== 'exclude')
-  const { mergedRecords, conflictRecords } = mergeRecords(mergeCandidates.filter((record) => record.sourceType !== 'repair'))
+  const { mergedRecords, conflictRecords: mergeConflictRecords } = mergeRecords(mergeCandidates.filter((record) => record.sourceType !== 'repair'))
+  const defaultScopeConflictRecords = buildDefaultScopeConflictRecords(mergedRecords)
+  const conflictRecords = [...mergeConflictRecords, ...defaultScopeConflictRecords]
   input.onStageChange?.('stage7_merge')
   const gatedInput = [...mergedRecords, ...promotedRecords.filter((record) => record.sourceType === 'repair')]
   const { approvedRecords, pendingRecords } = gateRecords(gatedInput)
@@ -1542,6 +2376,20 @@ export function buildKnowledgeArtifacts(input: BuildKnowledgeArtifactsInput): Bu
     ],
   }
 
+  const stageArtifactCounts = {
+    sourceManifest: sourceManifest.length,
+    rawRecords: rawRecords.length,
+    cleanedRecords: cleanedRecords.length,
+    routedRecords: routedRecords.length,
+    structuredRecords: structuredRecords.length,
+    promotedRecords: promotedRecords.length,
+    mergedRecords: mergedRecords.length,
+    conflictRecords: conflictRecords.length,
+    gatedRecords: approvedRecords.length,
+    parents: parents.length,
+    chunks: chunks.length,
+  }
+
   const stageArtifacts: Record<string, Array<Record<string, unknown>>> = {
     sourceManifest: sourceManifest.map((record) => ({
       id: record.id,
@@ -1554,14 +2402,14 @@ export function buildKnowledgeArtifacts(input: BuildKnowledgeArtifactsInput): Bu
       riskLevel: record.riskLevel,
       riskReason: record.riskReason,
       sourcePriority: record.sourcePriority,
-    })),
+    })).slice(0, STAGE_ARTIFACT_SAMPLE_LIMIT),
     rawRecords: stageArtifactRows(rawRecords),
     cleanedRecords: stageArtifactRows(cleanedRecords),
     routedRecords: stageArtifactRows(routedRecords),
     structuredRecords: stageArtifactRows(structuredRecords),
     promotedRecords: stageArtifactRows(promotedRecords),
     mergedRecords: stageArtifactRows(mergedRecords),
-    conflictRecords: stageArtifactRows(conflictRecords),
+    conflictRecords: reviewArtifactRows(conflictRecords),
     gatedRecords: stageArtifactRows(approvedRecords),
     parents: parents.map((parent) => ({
       id: parent.id,
@@ -1570,16 +2418,17 @@ export function buildKnowledgeArtifacts(input: BuildKnowledgeArtifactsInput): Bu
       recordKind: parent.record_kind,
       sourceFiles: parent.source_files,
       sourceRecordIds: parent.source_record_ids,
-      metadata: parent.metadata,
-    })),
+      metadata: manifestMetadata(parent.metadata),
+    })).slice(0, STAGE_ARTIFACT_SAMPLE_LIMIT),
     chunks: chunks.map((chunk) => ({
       id: chunk.id,
       parentId: chunk.parent_id,
       chunkOrder: chunk.chunk_order,
       sectionTitle: chunk.section_title,
       chunkType: chunk.chunk_type,
-      metadata: chunk.metadata,
-    })),
+      contextPreview: chunk.context_text.slice(0, 240),
+      metadata: manifestMetadata(chunk.metadata),
+    })).slice(0, STAGE_ARTIFACT_SAMPLE_LIMIT),
   }
 
   const manifestBase = {
@@ -1589,29 +2438,12 @@ export function buildKnowledgeArtifacts(input: BuildKnowledgeArtifactsInput): Bu
     sourceSummary,
     stageSummary,
     coverageAudit,
-    pendingRecords: pendingRecords.map((record) => ({
-      id: record.id,
-      question: record.question,
-      reason: record.pendingReason || record.riskReason,
-      metadata: record.metadata,
-      sourceFiles: record.sourceFiles,
-    })),
-    blockedRecords: conflictRecords.map((record) => ({
-      id: record.id,
-      question: record.question,
-      reason: record.blockedReason,
-      metadata: record.metadata,
-      sourceFiles: record.sourceFiles,
-    })),
-    highRiskRecords: highRiskRecords.map((record) => ({
-      id: record.id,
-      question: record.question,
-      reason: record.riskReason,
-      metadata: record.metadata,
-      sourceFiles: record.sourceFiles,
-    })),
+    pendingRecords: reviewQueueRows(pendingRecords, (record) => record.pendingReason || record.riskReason),
+    blockedRecords: reviewQueueRows(conflictRecords, (record) => record.blockedReason),
+    highRiskRecords: reviewQueueRows(highRiskRecords, (record) => record.riskReason),
     documentDiagnostics,
     scopeDiagnostics,
+    stageArtifactCounts,
     stageArtifacts,
     retrievalContract: {
       version: 1,
@@ -1646,6 +2478,7 @@ export function buildKnowledgeArtifacts(input: BuildKnowledgeArtifactsInput): Bu
         coverageAudit,
         documentDiagnostics,
         scopeDiagnostics,
+        stageArtifactCounts,
         stageArtifacts,
         retrievalContract: manifestBase.retrievalContract,
         cleaningContract: manifestBase.cleaningContract,

@@ -53,6 +53,20 @@ function extractLinks(data: unknown): unknown[] {
   return []
 }
 
+function extractCandidateWindows(data: unknown): unknown[] {
+  if (typeof data === "object" && data !== null && !Array.isArray(data)) {
+    return asArray((data as Record<string, unknown>).candidateWindows)
+  }
+  return []
+}
+
+function extractRuleChecks(data: unknown): unknown[] {
+  if (typeof data === "object" && data !== null && !Array.isArray(data)) {
+    return asArray((data as Record<string, unknown>).ruleChecks)
+  }
+  return []
+}
+
 function firstFreshness(results: RuntimeToolResult[]): DataFreshnessSummary | undefined {
   return results.find((result) => result.dataFreshness)?.dataFreshness
 }
@@ -74,6 +88,24 @@ function latestResolvedQuery(state: SentimentRuntimeState): unknown {
       && isResolvedQueryInput(record.toolCall.input)
     ))
     ?.toolCall.input
+}
+
+function allResolvedQueries(state: SentimentRuntimeState): unknown[] {
+  return state.toolTrace
+    .filter((record) => (
+      ["query_metrics", "query_conversations"].includes(record.toolCall.name)
+      && isResolvedQueryInput(record.toolCall.input)
+    ))
+    .map((record) => record.toolCall.input)
+}
+
+function metricResultGroupsFromState(state: SentimentRuntimeState): { input: unknown; data: unknown[] }[] {
+  return state.toolTrace
+    .filter((record) => record.toolCall.name === "query_metrics")
+    .map((record) => ({
+      input: record.toolCall.input,
+      data: asArray(record.result.data),
+    }))
 }
 
 function unique(values: string[]): string[] {
@@ -103,9 +135,11 @@ export function assembleAnswerContext(input: AssembleAnswerContextInput): Answer
     if (result.missingData && result.missingData.length > 0) return result.missingData
     return result.status !== "ready" ? [`${result.toolName}: ${result.summary}`] : []
   }))
-  const resultRefs = results
-    .map((result) => result.resultRef)
-    .filter((value): value is string => Boolean(value))
+  const resultRefs = unique(
+    results
+      .map((result) => result.resultRef)
+      .filter((value): value is string => Boolean(value)),
+  )
   const groundedFacts = results.flatMap((result) => result.groundedFacts ?? [])
   const dataRequests = results
     .map((result) => result.dataRequest)
@@ -125,6 +159,8 @@ export function assembleAnswerContext(input: AssembleAnswerContextInput): Answer
   return {
     userQuestion: input.state.userQuestion,
     resolvedQuery: latestResolvedQuery(input.state),
+    resolvedQueries: allResolvedQueries(input.state),
+    metricResultGroups: metricResultGroupsFromState(input.state),
     dataStatus,
     metricStatus: statusFor(results, ["query_metrics"]),
     evidenceStatus: statusFor(results, ["query_conversations"]),
@@ -132,11 +168,16 @@ export function assembleAnswerContext(input: AssembleAnswerContextInput): Answer
     guidanceStatus: statusFor(results, ["generate_supervisor_guidance"]),
     dataFreshness: firstFreshness(results),
     metricResults,
+    naturalSummaries: results
+      .map((result) => result.naturalSummary)
+      .filter((value): value is string => Boolean(value && value.trim())),
     evidenceSet,
     evidenceRefs: extractEvidenceRefs(evidenceSet),
     knowledgeHits,
     knowledgeMatches: matchResults.flatMap((result) => extractMatches(result.data)),
     knowledgeEvidenceLinks: matchResults.flatMap((result) => extractLinks(result.data)),
+    candidateConversationWindows: matchResults.flatMap((result) => extractCandidateWindows(result.data)),
+    ruleChecks: matchResults.flatMap((result) => extractRuleChecks(result.data)),
     supervisorGuidance: guidanceResults,
     citations: [],
     resultRefs,

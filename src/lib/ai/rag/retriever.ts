@@ -78,6 +78,10 @@ function asNumber(value: unknown, fallback = 0): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback
 }
 
+function uniqueStrings(values: string[]): string[] {
+  return [...new Set(values.filter(Boolean))]
+}
+
 function asBoolean(value: unknown): boolean {
   if (typeof value === 'boolean') return value
   const normalized = String(value ?? '').trim().toLowerCase()
@@ -85,7 +89,10 @@ function asBoolean(value: unknown): boolean {
 }
 
 function getParentQuestion(parent: Record<string, unknown>): string {
-  return asString(parent.question_clean) || asString(parent.question) || asString(asRecord(parent.metadata).question)
+  return asString(parent.question_clean) ||
+    asString(parent.question) ||
+    asString(parent.question_raw) ||
+    asString(asRecord(parent.metadata).question)
 }
 
 function getQuestionAliases(metadata: Record<string, unknown>, parent?: Record<string, unknown>): string[] {
@@ -103,6 +110,8 @@ function getQuestionAliases(metadata: Record<string, unknown>, parent?: Record<s
 function getQuestionAliasSignatures(metadata: Record<string, unknown>, parent?: Record<string, unknown>): string[] {
   const parentMetadata = parent ? asRecord(parent.metadata) : {}
   return [
+    ...asStringArray(parent?.question_alias_signatures),
+    ...asStringArray(parent?.questionAliasSignatures),
     ...asStringArray(parentMetadata.question_alias_signatures),
     ...asStringArray(parentMetadata.questionAliasSignatures),
     ...asStringArray(metadata.question_alias_signatures),
@@ -113,6 +122,8 @@ function getQuestionAliasSignatures(metadata: Record<string, unknown>, parent?: 
 function getSourceParentQuestions(metadata: Record<string, unknown>, parent?: Record<string, unknown>): string[] {
   const parentMetadata = parent ? asRecord(parent.metadata) : {}
   return [
+    ...asStringArray(parent?.source_parent_questions),
+    ...asStringArray(parent?.sourceParentQuestions),
     ...asStringArray(parentMetadata.source_parent_questions),
     ...asStringArray(parentMetadata.sourceParentQuestions),
     ...asStringArray(metadata.source_parent_questions),
@@ -130,31 +141,40 @@ function toInternalChunk(
   const parent = parentById.get(docId) ?? {}
   const rawMetadata = asRecord(rawChunk.metadata)
   const parentMetadata = asRecord(parent.metadata)
-  const questionAliases = [
+  const questionAliases = uniqueStrings([
     ...asStringArray(parent.question_aliases),
     ...asStringArray(parent.questionAliases),
     ...asStringArray(parentMetadata.question_aliases),
     ...asStringArray(parentMetadata.questionAliases),
+    ...asStringArray(rawChunk.question_aliases),
+    ...asStringArray(rawChunk.questionAliases),
     ...asStringArray(rawMetadata.question_aliases),
     ...asStringArray(rawMetadata.questionAliases),
-  ]
-  const questionAliasSignatures = [
+  ])
+  const questionAliasSignatures = uniqueStrings([
     ...asStringArray(parent.question_alias_signatures),
     ...asStringArray(parent.questionAliasSignatures),
     ...asStringArray(parentMetadata.question_alias_signatures),
     ...asStringArray(parentMetadata.questionAliasSignatures),
+    ...asStringArray(rawChunk.question_alias_signatures),
+    ...asStringArray(rawChunk.questionAliasSignatures),
     ...asStringArray(rawMetadata.question_alias_signatures),
     ...asStringArray(rawMetadata.questionAliasSignatures),
-  ]
-  const sourceParentQuestions = [
+  ])
+  const sourceParentQuestions = uniqueStrings([
     ...asStringArray(parent.source_parent_questions),
     ...asStringArray(parent.sourceParentQuestions),
     ...asStringArray(parentMetadata.source_parent_questions),
     ...asStringArray(parentMetadata.sourceParentQuestions),
+    ...asStringArray(rawChunk.source_parent_questions),
+    ...asStringArray(rawChunk.sourceParentQuestions),
     ...asStringArray(rawMetadata.source_parent_questions),
     ...asStringArray(rawMetadata.sourceParentQuestions),
-  ]
-  const question = getParentQuestion(parent) || asString(rawChunk.question)
+  ])
+  const question = getParentQuestion(parent) ||
+    asString(rawChunk.question_clean) ||
+    asString(rawChunk.question) ||
+    asString(rawChunk.question_raw)
   const sectionTitle = asString(rawChunk.section_title) || asString(rawChunk.sectionTitle)
   const chunkText = asString(rawChunk.chunk_text) || asString(rawChunk.chunkText)
   const chunkKind = asString(rawMetadata.chunk_kind) ||
@@ -171,12 +191,34 @@ function toInternalChunk(
   const embeddingText = asString(rawChunk.embedding_text) ||
     asString(rawChunk.embeddingText) ||
     [question, sectionTitle, chunkText].filter(Boolean).join('\n')
+  const questionNormalized = asString(rawChunk.question_normalized) ||
+    asString(rawChunk.questionNormalized) ||
+    asString(parent.question_normalized) ||
+    asString(parent.questionNormalized) ||
+    asString(parentMetadata.question_normalized) ||
+    asString(parentMetadata.questionNormalized) ||
+    asString(rawMetadata.question_normalized) ||
+    asString(rawMetadata.questionNormalized)
+  const questionSignature = asString(rawChunk.question_signature) ||
+    asString(rawChunk.questionSignature) ||
+    asString(parent.question_signature) ||
+    asString(parent.questionSignature) ||
+    asString(parentMetadata.question_signature) ||
+    asString(parentMetadata.questionSignature) ||
+    asString(rawMetadata.question_signature) ||
+    asString(rawMetadata.questionSignature)
+  const answerPreview = asString(parent.answer_preview) ||
+    asString(parent.answerPreview) ||
+    asString(parent.answer_clean) ||
+    asString(parent.answer_raw) ||
+    asString(parent.answer) ||
+    chunkText
 
   return {
     chunkId: asString(rawChunk.id) || asString(rawChunk.chunk_id) || asString(rawChunk.chunkId),
     docId,
     question,
-    answerPreview: asString(parent.answer_preview) || asString(parent.answerPreview),
+    answerPreview,
     chunkText,
     embeddingText,
     chunkIndex: asNumber(rawChunk.chunk_order ?? rawChunk.chunk_index ?? rawChunk.chunkIndex, 0),
@@ -187,9 +229,25 @@ function toInternalChunk(
     metadata: {
       ...parentMetadata,
       ...rawMetadata,
+      question_normalized: questionNormalized,
+      questionNormalized,
+      question_signature: questionSignature,
+      questionSignature,
       question_aliases: questionAliases,
       question_alias_signatures: questionAliasSignatures,
       source_parent_questions: sourceParentQuestions,
+      scope_terms: asStringArray(rawChunk.scope_terms).length > 0
+        ? asStringArray(rawChunk.scope_terms)
+        : asStringArray(parent.scope_terms).length > 0
+          ? asStringArray(parent.scope_terms)
+          : asStringArray(rawMetadata.scope_terms).length > 0
+            ? asStringArray(rawMetadata.scope_terms)
+            : asStringArray(parentMetadata.scope_terms),
+      scope_text: asString(rawChunk.scope_text) ||
+        asString(parent.scope_text) ||
+        asString(rawMetadata.scope_text) ||
+        asString(parentMetadata.scope_text),
+      is_exact_faq: rawChunk.is_exact_faq ?? parent.is_exact_faq ?? rawMetadata.is_exact_faq ?? parentMetadata.is_exact_faq,
       chunk_id: asString(rawChunk.id) || asString(rawChunk.chunk_id) || asString(rawChunk.chunkId),
       chunk_index: asNumber(rawChunk.chunk_order ?? rawChunk.chunk_index ?? rawChunk.chunkIndex, 0),
       chunk_total: asNumber(rawChunk.chunk_total ?? rawChunk.chunkTotal, 1),
@@ -206,6 +264,10 @@ function buildChunks(ingest: IndexIngestData): InternalChunk[] {
     const id = asString(parent.id)
     if (id) {
       parentById.set(id, parent)
+    }
+    const docId = asString(parent.doc_id) || asString(parent.docId)
+    if (docId) {
+      parentById.set(docId, parent)
     }
   }
 

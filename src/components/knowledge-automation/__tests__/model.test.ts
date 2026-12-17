@@ -200,4 +200,84 @@ describe("knowledge automation model", () => {
       currentStep: "risk_review",
     })
   })
+
+  it("keeps explicitly completed risk review tasks in cleaned result review", () => {
+    const task = {
+      id: "task-reviewed",
+      projectId: "project-1",
+      knowledgeBaseId: "kb-1",
+      knowledgeVersionId: "kv-reviewed",
+      knowledgeIndexVersionId: null,
+      name: "已确认任务",
+      taskType: "full" as const,
+      status: "pending" as const,
+      currentStep: "result_review",
+      progress: 100,
+      baseVersionId: null,
+      input: {
+        documentIds: ["doc-1"],
+        manualDrafts: [],
+        repairQuestions: [],
+      },
+      stageSummary: null,
+      errorMessage: null,
+      createdAt: "2026-04-22T09:00:00.000Z",
+      updatedAt: "2026-04-22T10:00:00.000Z",
+      startedAt: "2026-04-22T09:05:00.000Z",
+      completedAt: null,
+    }
+
+    const effective = resolveEffectiveTaskState(task, [
+      {
+        id: "kv-reviewed",
+        knowledgeBaseId: "kb-1",
+        taskId: "task-reviewed",
+        name: "已确认草稿版本",
+        status: "draft",
+        buildProfile: "generic_customer_service",
+        sourceSummary: {},
+        stageSummary: {
+          sourceCount: 2,
+          excludedCount: 0,
+          rawRecordCount: 2,
+          cleanedCount: 2,
+          includeCount: 2,
+          highRiskCount: 1,
+          conflictCount: 0,
+          pendingCount: 0,
+          blockedCount: 1,
+          approvedCount: 1,
+          parentCount: 1,
+          chunkCount: 2,
+          coverage: 50,
+          orphanCount: 1,
+          ambiguityCount: 0,
+          stageCounts: [],
+        },
+        coverageAudit: {
+          coverage: 50,
+          auditStatus: "warning",
+          reasons: ["High-risk records require manual review before release"],
+          orphanRecords: ["How to restore factory settings?"],
+          ambiguityRecords: [],
+        },
+        qaPairCount: 1,
+        parentCount: 1,
+        chunkCount: 2,
+        pendingCount: 0,
+        blockedCount: 1,
+        parentsFilePath: "/tmp/parents.jsonl",
+        chunksFilePath: "/tmp/chunks.jsonl",
+        manifestFilePath: "/tmp/manifest.json",
+        createdAt: "2026-04-22T10:00:00.000Z",
+        updatedAt: "2026-04-22T10:00:00.000Z",
+        publishedAt: null,
+      },
+    ])
+
+    expect(effective).toEqual({
+      status: "pending",
+      currentStep: "result_review",
+    })
+  })
 })

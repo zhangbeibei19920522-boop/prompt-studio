@@ -14,6 +14,11 @@ export interface KnowledgeArtifactPaths {
   parentsFilePath: string
   chunksFilePath: string
   manifestFilePath: string
+  deliveryDir?: string
+  deliveryParentsFilePath?: string
+  deliveryChunksFilePath?: string
+  deliveryManifestFilePath?: string
+  deliveryQaReportFilePath?: string
   indexManifestFilePath: string
   indexParentsFilePath: string
   indexChunksFilePath: string
@@ -43,6 +48,11 @@ export function buildKnowledgeArtifactPaths(input: KnowledgeArtifactPathsInput):
     parentsFilePath: path.join(versionDir, 'parents.jsonl'),
     chunksFilePath: path.join(versionDir, 'chunks.jsonl'),
     manifestFilePath: path.join(versionDir, 'manifest.json'),
+    deliveryDir: path.join(versionDir, 'delivery'),
+    deliveryParentsFilePath: path.join(versionDir, 'delivery', 'parents.jsonl.gz'),
+    deliveryChunksFilePath: path.join(versionDir, 'delivery', 'chunks.jsonl.gz'),
+    deliveryManifestFilePath: path.join(versionDir, 'delivery', 'delivery_manifest.json'),
+    deliveryQaReportFilePath: path.join(versionDir, 'delivery', 'QA_REPORT.md'),
     indexManifestFilePath: path.join(indexDir, 'manifest.json'),
     indexParentsFilePath: path.join(indexDir, 'parents.jsonl'),
     indexChunksFilePath: path.join(indexDir, 'chunks.jsonl'),

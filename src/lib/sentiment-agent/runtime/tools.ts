@@ -74,6 +74,10 @@ function latestEvidenceSet(state: SentimentRuntimeState): unknown[] {
   return result.evidence?.length ? result.evidence : asArray(result.data)
 }
 
+function latestConversationWindows(state: SentimentRuntimeState): unknown[] {
+  return latestResult(state, "query_conversations")?.conversationWindows ?? []
+}
+
 function latestKnowledgeHits(state: SentimentRuntimeState): unknown[] {
   return asArray(latestResult(state, "search_knowledge")?.data)
 }
@@ -81,11 +85,15 @@ function latestKnowledgeHits(state: SentimentRuntimeState): unknown[] {
 function latestKnowledgeMatchData(state: SentimentRuntimeState): {
   matches: unknown[]
   links: unknown[]
+  ruleChecks: unknown[]
+  candidateWindows: unknown[]
 } {
   const data = asRecord(latestResult(state, "analyze_knowledge_match")?.data)
   return {
     matches: asArray(data.matches),
     links: asArray(data.links),
+    ruleChecks: asArray(data.ruleChecks),
+    candidateWindows: asArray(data.candidateWindows),
   }
 }
 
@@ -105,9 +113,13 @@ function enrichToolInputFromTrace(
 
   if (toolCall.name === "analyze_knowledge_match") {
     const evidenceSet = latestEvidenceSet(state)
+    const conversationWindows = latestConversationWindows(state)
     const knowledgeHits = latestKnowledgeHits(state)
     if (!hasAnyKey(input, ["evidence_set", "evidenceSet", "evidence"]) && evidenceSet.length > 0) {
       input.evidence_set = evidenceSet
+    }
+    if (!hasAnyKey(input, ["conversation_windows", "conversationWindows", "conversations"]) && conversationWindows.length > 0) {
+      input.conversation_windows = conversationWindows
     }
     if (!hasAnyKey(input, ["knowledge_hits", "knowledgeHits", "knowledge"]) && knowledgeHits.length > 0) {
       input.knowledge_hits = knowledgeHits
@@ -116,7 +128,7 @@ function enrichToolInputFromTrace(
 
   if (toolCall.name === "generate_supervisor_guidance") {
     const evidenceSet = latestEvidenceSet(state)
-    const { matches, links } = latestKnowledgeMatchData(state)
+    const { matches, links, ruleChecks, candidateWindows } = latestKnowledgeMatchData(state)
     if (!hasAnyKey(input, ["evidence_set", "evidenceSet", "evidence"]) && evidenceSet.length > 0) {
       input.evidence_set = evidenceSet
     }
@@ -125,6 +137,12 @@ function enrichToolInputFromTrace(
     }
     if (!hasAnyKey(input, ["knowledge_evidence_links", "knowledgeEvidenceLinks"]) && links.length > 0) {
       input.knowledge_evidence_links = links
+    }
+    if (!hasAnyKey(input, ["rule_checks", "ruleChecks"]) && ruleChecks.length > 0) {
+      input.rule_checks = ruleChecks
+    }
+    if (!hasAnyKey(input, ["candidate_windows", "candidateWindows"]) && candidateWindows.length > 0) {
+      input.candidate_windows = candidateWindows
     }
   }
 
@@ -143,7 +161,14 @@ export async function executeRuntimeToolCalls(
   let traceSequence = input.state.toolTrace.length
 
   for (const originalToolCall of input.toolCalls) {
-    const toolCall = enrichToolInputFromTrace(input.state, originalToolCall)
+    // 同批内可能出现 search_knowledge → query_conversations → analyze_knowledge_match
+    // 串联调用。enrichToolInputFromTrace 必须能看到本批中已执行的前序结果，
+    // 否则 analyze/guidance 拿不到 knowledge_hits / evidence 而降级。
+    const enrichState: SentimentRuntimeState = {
+      ...input.state,
+      toolTrace: [...input.state.toolTrace, ...trace],
+    }
+    const toolCall = enrichToolInputFromTrace(enrichState, originalToolCall)
     eventSequence += 1
     events.push(createEvent(input.state, eventSequence, {
       eventType: "tool_call_started",

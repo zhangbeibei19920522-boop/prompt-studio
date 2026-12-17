@@ -2,7 +2,6 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 
-import { getSettings } from '@/lib/db/repositories/settings'
 import { findKnowledgeBaseById } from '@/lib/db/repositories/knowledge-bases'
 import { findKnowledgeIndexVersionById } from '@/lib/db/repositories/knowledge-index-versions'
 import { findKnowledgeVersionById } from '@/lib/db/repositories/knowledge-versions'
@@ -108,6 +107,10 @@ function asString(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
 
+function chunkId(chunk: Record<string, unknown>): string {
+  return asString(chunk.id) || asString(chunk.chunk_id) || asString(chunk.chunkId)
+}
+
 function positiveIntegerFromEnv(value: string | undefined): number | undefined {
   if (!value) return undefined
   const parsed = Number.parseInt(value, 10)
@@ -115,25 +118,17 @@ function positiveIntegerFromEnv(value: string | undefined): number | undefined {
 }
 
 export function resolveIndexEmbeddingClient(): EmbeddingClient | null {
-  let settings: ReturnType<typeof getSettings> | null = null
-  try {
-    settings = getSettings()
-  } catch {
-    settings = null
-  }
-
   const apiKey =
     process.env.EMBEDDING_API_KEY ||
     process.env.DASHSCOPE_API_KEY ||
     process.env.QA_VERIFY_API_KEY ||
-    settings?.apiKey ||
     ''
   if (!apiKey) return null
 
   return createExternalEmbeddingClient({
     apiKey,
     modelName: process.env.EMBEDDING_MODEL || DEFAULT_EMBEDDING_MODEL,
-    baseUrl: process.env.EMBEDDING_BASE_URL || process.env.DASHSCOPE_BASE_URL || settings?.baseUrl || DEFAULT_EMBEDDING_BASE_URL,
+    baseUrl: process.env.EMBEDDING_BASE_URL || process.env.DASHSCOPE_BASE_URL || DEFAULT_EMBEDDING_BASE_URL,
     batchSize: positiveIntegerFromEnv(process.env.EMBEDDING_BATCH_SIZE),
     parallelRequests: positiveIntegerFromEnv(process.env.EMBEDDING_PARALLEL_REQUESTS),
   })
@@ -216,7 +211,7 @@ function buildLocalVectorRows(chunks: Record<string, unknown>[]): Record<string,
     const embeddingText = chunkEmbeddingText(chunk)
 
     return {
-      chunk_id: asString(chunk.id),
+      chunk_id: chunkId(chunk),
       parent_id: asString(chunk.parent_id) || asString(chunk.parentId),
       embedding_text: embeddingText,
       text_type: chunkTextType(chunk),
@@ -234,7 +229,7 @@ async function buildExternalVectorRows(
 ): Promise<Record<string, unknown>[]> {
   const rows = chunks.map((chunk) => ({
     chunk,
-    chunk_id: asString(chunk.id),
+    chunk_id: chunkId(chunk),
     parent_id: asString(chunk.parent_id) || asString(chunk.parentId),
     embedding_text: chunkEmbeddingText(chunk),
     text_type: chunkTextType(chunk),

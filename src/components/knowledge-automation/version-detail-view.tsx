@@ -1,12 +1,15 @@
 "use client"
 
 import { ArrowLeft, Search } from "lucide-react"
-import { useMemo, useState } from "react"
+import { FormEvent, useEffect, useState } from "react"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { knowledgeApi } from "@/lib/utils/api-client"
 import { cn } from "@/lib/utils"
-import type { KnowledgeVersion } from "@/types/database"
+import type { KnowledgeChunk, KnowledgeParentPage, KnowledgeVersion } from "@/types/database"
+
+const PARENT_PAGE_SIZE = 50
 
 function GateRow({ label, value }: { label: string; value: string }) {
   return (
@@ -25,27 +28,80 @@ export function VersionDetailView({
   onBack: () => void
 }) {
   const [selectedTab, setSelectedTab] = useState<"basic" | "items">("basic")
+  const [keywordInput, setKeywordInput] = useState("")
   const [keyword, setKeyword] = useState("")
+  const [parentPage, setParentPage] = useState<KnowledgeParentPage | null>(null)
+  const [page, setPage] = useState(1)
+  const [isLoadingParents, setIsLoadingParents] = useState(false)
+  const [parentError, setParentError] = useState<string | null>(null)
+  const [expandedParentId, setExpandedParentId] = useState<string | null>(null)
+  const [chunksByParentId, setChunksByParentId] = useState<Record<string, KnowledgeChunk[]>>({})
+  const [loadingChunkParentIds, setLoadingChunkParentIds] = useState<Record<string, boolean>>({})
 
-  const filteredParents = useMemo(() => {
-    if (!version?.parents) return []
-    const normalizedKeyword = keyword.trim().toLowerCase()
-    if (!normalizedKeyword) return version.parents
+  useEffect(() => {
+    setParentPage(null)
+    setChunksByParentId({})
+    setExpandedParentId(null)
+    setPage(1)
+    setKeyword("")
+    setKeywordInput("")
+  }, [version?.id])
 
-    return version.parents.filter((parent) => {
-      const chunks = version.chunks?.filter((chunk) => chunk.parentId === parent.id) ?? []
-      const haystack = [
-        parent.question,
-        parent.answer,
-        parent.questionAliases.join(" "),
-        chunks.map((chunk) => chunk.chunkText).join(" "),
-      ]
-        .join(" ")
-        .toLowerCase()
+  useEffect(() => {
+    if (!version?.id || selectedTab !== "items") return
 
-      return haystack.includes(normalizedKeyword)
-    })
-  }, [keyword, version])
+    let active = true
+    setIsLoadingParents(true)
+    setParentError(null)
+    void knowledgeApi
+      .listKnowledgeVersionParents(version.id, {
+        page,
+        pageSize: PARENT_PAGE_SIZE,
+        query: keyword,
+      })
+      .then((nextPage) => {
+        if (!active) return
+        setParentPage(nextPage)
+        setExpandedParentId(null)
+      })
+      .catch((error) => {
+        if (!active) return
+        setParentError(error instanceof Error ? error.message : "加载问答对失败")
+      })
+      .finally(() => {
+        if (active) setIsLoadingParents(false)
+      })
+
+    return () => {
+      active = false
+    }
+  }, [keyword, page, selectedTab, version?.id])
+
+  function submitSearch(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setPage(1)
+    setKeyword(keywordInput.trim())
+  }
+
+  function toggleChunks(parentId: string) {
+    if (!version?.id) return
+    if (expandedParentId === parentId) {
+      setExpandedParentId(null)
+      return
+    }
+    setExpandedParentId(parentId)
+    if (chunksByParentId[parentId]) return
+
+    setLoadingChunkParentIds((current) => ({ ...current, [parentId]: true }))
+    void knowledgeApi
+      .listKnowledgeVersionChunks(version.id, parentId)
+      .then((chunks) => {
+        setChunksByParentId((current) => ({ ...current, [parentId]: chunks }))
+      })
+      .finally(() => {
+        setLoadingChunkParentIds((current) => ({ ...current, [parentId]: false }))
+      })
+  }
 
   if (!version) {
     return (
@@ -183,22 +239,66 @@ export function VersionDetailView({
               </>
             ) : (
               <>
-                <div className="relative">
+                <form className="flex gap-2" onSubmit={submitSearch}>
+                  <div className="relative min-w-0 flex-1">
                   <Search className="pointer-events-none absolute left-3 top-2.5 size-4 text-slate-400" />
                   <input
                     type="text"
-                    value={keyword}
-                    onChange={(event) => setKeyword(event.target.value)}
+                    value={keywordInput}
+                    onChange={(event) => setKeywordInput(event.target.value)}
                     className="min-h-9 w-full rounded-md border border-slate-200 px-9 text-sm outline-none transition placeholder:text-slate-400 focus:border-slate-400"
                     placeholder="搜索问答对或索引内容"
                     aria-label="搜索索引内容"
                   />
-                </div>
+                  </div>
+                  <Button type="submit" variant="outline">
+                    搜索
+                  </Button>
+                </form>
 
                 <div className="mt-4 space-y-4">
-                  {filteredParents.length > 0 ? (
-                    filteredParents.map((parent) => {
-                      const parentChunks = version.chunks?.filter((chunk) => chunk.parentId === parent.id) ?? []
+                  {parentError ? (
+                    <div className="rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">
+                      {parentError}
+                    </div>
+                  ) : null}
+
+                  {isLoadingParents ? (
+                    <div className="rounded-lg border border-slate-200 bg-white p-4 text-sm text-slate-500">
+                      正在加载问答对...
+                    </div>
+                  ) : null}
+
+                  {parentPage && parentPage.items.length > 0 ? (
+                    <>
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-4 py-3 text-sm text-slate-600">
+                      <span>
+                        共 {parentPage.total} 条，当前第 {parentPage.page} 页
+                      </span>
+                      <div className="flex gap-2">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          disabled={parentPage.page <= 1 || isLoadingParents}
+                          onClick={() => setPage((current) => Math.max(1, current - 1))}
+                        >
+                          上一页
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          disabled={parentPage.page * parentPage.pageSize >= parentPage.total || isLoadingParents}
+                          onClick={() => setPage((current) => current + 1)}
+                        >
+                          下一页
+                        </Button>
+                      </div>
+                    </div>
+
+                    {parentPage.items.map((parent) => {
+                      const expanded = expandedParentId === parent.id
+                      const parentChunks = chunksByParentId[parent.id] ?? []
+                      const isLoadingChunks = Boolean(loadingChunkParentIds[parent.id])
 
                       return (
                         <article key={parent.id} className="rounded-lg border border-slate-200 bg-white p-4">
@@ -225,8 +325,18 @@ export function VersionDetailView({
                           </div>
 
                           <div className="mt-4 space-y-3">
-                            <div className="text-sm font-semibold text-slate-950">Chunks 信息</div>
-                            {parentChunks.length > 0 ? (
+                            <div className="flex items-center justify-between gap-3">
+                              <div className="text-sm font-semibold text-slate-950">Chunks 信息</div>
+                              <Button type="button" variant="outline" size="sm" onClick={() => toggleChunks(parent.id)}>
+                                {expanded ? "收起 chunks" : "查看 chunks"}
+                              </Button>
+                            </div>
+                            {expanded && isLoadingChunks ? (
+                              <div className="rounded-md border border-slate-200 bg-slate-50 p-3 text-sm text-slate-500">
+                                正在加载 chunks...
+                              </div>
+                            ) : null}
+                            {expanded && parentChunks.length > 0 ? (
                               parentChunks.map((chunk) => (
                                 <div key={chunk.id} className="rounded-md border border-slate-200 p-3">
                                   <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500">
@@ -250,20 +360,23 @@ export function VersionDetailView({
                                   </div>
                                 </div>
                               ))
-                            ) : (
+                            ) : null}
+                            {expanded && !isLoadingChunks && parentChunks.length === 0 ? (
                               <div className="rounded-md border border-dashed border-slate-200 bg-slate-50 p-3 text-sm text-slate-500">
                                 当前问答对还没有对应的索引片段。
                               </div>
-                            )}
+                            ) : null}
                           </div>
                         </article>
                       )
-                    })
-                  ) : (
+                    })}
+                    </>
+                  ) : null}
+                  {parentPage && parentPage.items.length === 0 && !isLoadingParents ? (
                     <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 p-8 text-center text-sm text-slate-500">
                       没有匹配的问答对内容。
                     </div>
-                  )}
+                  ) : null}
                 </div>
               </>
             )}

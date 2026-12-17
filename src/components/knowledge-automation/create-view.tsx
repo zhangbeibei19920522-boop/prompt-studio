@@ -134,7 +134,10 @@ export function CreateView(props: {
   const requiresManualDrafts = taskType === "manual"
   const requiresRepairQuestions = taskType === "repair"
   const effectiveSelectedVersionId = selectedVersionId || versionOptions[0]?.value || ""
-  const selectedScopeMapping = scopeMappings.find((scopeMapping) => scopeMapping.id === selectedMappingId) ?? null
+  const effectiveSelectedMappingId = scopeMappings.some((scopeMapping) => scopeMapping.id === selectedMappingId)
+    ? selectedMappingId
+    : ""
+  const selectedScopeMapping = scopeMappings.find((scopeMapping) => scopeMapping.id === effectiveSelectedMappingId) ?? null
   const canStart =
     taskName.trim().length > 0 &&
     (!requiresVersion || effectiveSelectedVersionId.length > 0) &&
@@ -246,7 +249,7 @@ export function CreateView(props: {
         taskType,
         baseVersionId: requiresVersion ? effectiveSelectedVersionId : null,
         documentIds: selectedDocumentIds,
-        mappingId: selectedMappingId || null,
+        mappingId: effectiveSelectedMappingId || null,
         manualDrafts: manualDrafts.map((draft) => ({
           title: draft.title,
           content: draft.content,
@@ -343,7 +346,7 @@ export function CreateView(props: {
               hint="可选。用于给 FAQ 补充产品型号、平台、品类等 scope；不会进入生成流程的用户 query。"
             >
               <select
-                value={selectedMappingId}
+                value={effectiveSelectedMappingId}
                 onChange={(event) => setSelectedMappingId(event.target.value)}
                 className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
                 disabled={isSubmitting}

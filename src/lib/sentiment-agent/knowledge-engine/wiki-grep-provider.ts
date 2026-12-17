@@ -15,6 +15,37 @@ const STOP_WORDS = new Set([
   "agent", "agents", "坐席", "客服", "客户", "这个", "那个", "什么", "如何", "为什么", "一个",
 ])
 
+const QUERY_TRANSLATION_GLOSSARY: Array<{ patterns: RegExp[]; terms: string[] }> = [
+  {
+    patterns: [/情绪承接/, /承接情绪/, /情绪安抚/, /安抚/, /共情/, /同理心/, /更不满/, /不满/, /抱怨/, /投诉/],
+    terms: ["empathy", "acknowledge", "acknowledgement", "concern", "frustration", "rapport", "de-escalation"],
+  },
+  {
+    patterns: [/政策解释/, /解释政策/, /直接解释/, /流程解释/, /规则解释/],
+    terms: ["policy", "policy explanation", "resolution steps"],
+  },
+  {
+    patterns: [/首响/, /首次响应/, /等待/, /等太久/, /响应慢/, /超时/],
+    terms: ["first response", "acknowledgement", "waiting time", "delayed response", "expectation setting"],
+  },
+  {
+    patterns: [/下一步/, /预期/, /时点/, /时间点/, /跟进/, /闭环/],
+    terms: ["next step", "timing expectation", "expectation setting", "ownership", "follow up"],
+  },
+  {
+    patterns: [/合规/, /违规/, /违反规定/, /违反规则/, /违反了/, /身份核实/, /身份验证/, /隐私/, /账户信息/, /敏感信息/, /披露/],
+    terms: ["compliance", "violation", "rule", "identity verification", "privacy", "account information", "account disclosure", "protected information"],
+  },
+  {
+    patterns: [/辱骂/, /不尊重/, /攻击/, /威胁/],
+    terms: ["abusive", "disrespectful", "warning", "escalation"],
+  },
+  {
+    patterns: [/培训/, /辅导/, /提升/, /表现不好/, /短板/],
+    terms: ["training", "coaching", "service gap", "training topic"],
+  },
+]
+
 function normalizePathForOutput(path: string): string {
   return path.split(sep).join("/")
 }
@@ -53,6 +84,7 @@ function unique(values: string[]): string[] {
 function collectSearchTerms(input: WikiGrepProviderInput): string[] {
   return unique([
     ...tokenizeKnowledgeQuery(input.query),
+    ...translateQueryToEnglishTerms(input.query),
     ...(input.categories ?? []),
     ...(input.riskTags ?? []),
     ...(input.scenarioTags ?? []),
@@ -60,8 +92,15 @@ function collectSearchTerms(input: WikiGrepProviderInput): string[] {
   ])
 }
 
-function includesTerm(text: string | undefined, term: string): boolean {
-  return Boolean(text && text.toLowerCase().includes(term))
+export function translateQueryToEnglishTerms(query: string): string[] {
+  const text = query.toLowerCase()
+  const terms: string[] = []
+  for (const entry of QUERY_TRANSLATION_GLOSSARY) {
+    if (entry.patterns.some((pattern) => pattern.test(text))) {
+      terms.push(...entry.terms)
+    }
+  }
+  return unique(terms)
 }
 
 function countMatchedTerms(text: string | undefined, terms: string[]): string[] {
@@ -82,8 +121,8 @@ function scoreArray(values: string[], terms: string[], weight: number): { score:
 
 function scoreKnowledgeAsset(asset: KnowledgeAsset, terms: string[]): { score: number; matchedTerms: string[] } {
   const scored = [
-    scoreField(`${asset.knowledgeId} ${asset.title}`, terms, 5),
-    scoreArray([asset.category ?? "", ...asset.riskTags, ...asset.scenarioTags], terms, 4),
+    scoreField(`${asset.knowledgeId} ${asset.title} ${asset.aliases.join(" ")} ${asset.searchTerms.join(" ")}`, terms, 5),
+    scoreArray([asset.category ?? "", ...asset.riskTags, ...asset.scenarioTags, ...asset.aliases, ...asset.searchTerms], terms, 4),
     scoreField(`${asset.trainingTopic ?? ""} ${asset.summary ?? ""}`, terms, 3),
     scoreField(`${asset.ruleText ?? ""} ${asset.doActions.join(" ")} ${asset.avoidActions.join(" ")}`, terms, 2),
     scoreField(asset.body, terms, 1),
@@ -92,6 +131,18 @@ function scoreKnowledgeAsset(asset: KnowledgeAsset, terms: string[]): { score: n
   const score = scored.reduce((sum, item) => sum + item.score, 0)
   const matchedTerms = unique(scored.flatMap((item) => item.matched))
   return { score, matchedTerms }
+}
+
+function assetAllowedByCategories(asset: KnowledgeAsset, categories: string[] | undefined): boolean {
+  const normalizedCategories = unique(categories ?? [])
+  if (normalizedCategories.length === 0) return true
+  const assetCategory = normalizeTerm(asset.category ?? "")
+  const sourceFile = normalizeTerm(asset.sourceFile)
+  return normalizedCategories.some((category) => (
+    assetCategory === category
+    || assetCategory.startsWith(`${category}.`)
+    || sourceFile.startsWith(`${category}/`)
+  ))
 }
 
 function buildSnippet(asset: KnowledgeAsset, matchedTerms: string[]): string {
@@ -206,6 +257,7 @@ export async function searchWikiGrepProvider(input: WikiGrepProviderInput): Prom
 
   const assets = (await Promise.all(discovery.files.map((file) => loadAsset(rootDir, file))))
     .filter((asset): asset is KnowledgeAsset => Boolean(asset))
+    .filter((asset) => assetAllowedByCategories(asset, input.categories))
 
   const scored = assets
     .map((asset) => {

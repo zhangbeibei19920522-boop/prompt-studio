@@ -1,12 +1,59 @@
-import type { ModelAction, RuntimeToolCall } from "./types"
+import type { ModelAction, MonitorProposal, RuntimeToolCall } from "./types"
+
+function scanFirstBalancedObject(source: string, startIndex: number): string | null {
+  let depth = 0
+  let inString = false
+  let escape = false
+  for (let i = startIndex; i < source.length; i += 1) {
+    const ch = source[i]
+    if (inString) {
+      if (escape) {
+        escape = false
+        continue
+      }
+      if (ch === "\\") {
+        escape = true
+        continue
+      }
+      if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      continue
+    }
+    if (ch === "{") {
+      depth += 1
+      continue
+    }
+    if (ch === "}") {
+      depth -= 1
+      if (depth === 0) {
+        return source.slice(startIndex, i + 1)
+      }
+    }
+  }
+  return null
+}
 
 function extractJsonCandidate(text: string): string | null {
   const fenced = text.match(/```(?:json)?\s*([\s\S]*?)\s*```/)
-  if (fenced?.[1]) return fenced[1].trim()
+  if (fenced?.[1]) {
+    const fencedTrimmed = fenced[1].trim()
+    if (fencedTrimmed.startsWith("{")) {
+      const balanced = scanFirstBalancedObject(fencedTrimmed, 0)
+      if (balanced) return balanced
+    }
+    return fencedTrimmed
+  }
 
   const trimmed = text.trim()
-  if (trimmed.startsWith("{") && trimmed.endsWith("}")) return trimmed
-  return null
+  const firstBrace = trimmed.indexOf("{")
+  if (firstBrace === -1) return null
+  const balanced = scanFirstBalancedObject(trimmed, firstBrace)
+  return balanced
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -29,6 +76,30 @@ function parseToolCalls(value: unknown): RuntimeToolCall[] | null {
   }
 
   return calls
+}
+
+function parseMonitorProposal(value: unknown): MonitorProposal | undefined {
+  if (!isRecord(value)) return undefined
+  const targetName = typeof value.target_name === "string" ? value.target_name.trim() : ""
+  const metric = typeof value.metric === "string" ? value.metric.trim() : ""
+  // 对象名和指标缺一不可——没有这两样，提议无法落库，整条提议丢弃（不影响主答案）。
+  if (!targetName || !metric) return undefined
+
+  const targetType = value.target_type === "team" ? "team" : "agent"
+  const period = value.period === "daily" || value.period === "biweekly" ? value.period : "weekly"
+  const baselineRaw = typeof value.baseline_value === "number" && Number.isFinite(value.baseline_value)
+    ? value.baseline_value
+    : null
+
+  return {
+    targetType,
+    targetName,
+    metric,
+    metricLabel: typeof value.metric_label === "string" ? value.metric_label.trim() : metric,
+    baselineValue: baselineRaw,
+    reason: typeof value.reason === "string" ? value.reason.trim() : "",
+    period,
+  }
 }
 
 export function parseModelAction(text: string): ModelAction {
@@ -83,6 +154,7 @@ export function parseModelAction(text: string): ModelAction {
       type: "final_answer",
       content: parsed.content,
       rawText,
+      monitorProposal: parseMonitorProposal(parsed.monitor_proposal),
     }
   }
 

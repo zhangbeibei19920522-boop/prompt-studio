@@ -24,6 +24,8 @@ export function scheduleKnowledgeBuildTask(taskId: string): void {
   queueMicrotask(async () => {
     try {
       await runKnowledgeBuildTask(taskId)
+    } catch (error) {
+      console.error('[knowledge-build-task] Background task failed', { taskId, error })
     } finally {
       activeTasks.delete(taskId)
     }

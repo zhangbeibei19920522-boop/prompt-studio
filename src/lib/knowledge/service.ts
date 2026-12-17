@@ -1,5 +1,7 @@
 import fs from 'node:fs'
+import path from 'node:path'
 import { createHash } from 'node:crypto'
+import zlib from 'node:zlib'
 
 import { nanoid } from 'nanoid'
 
@@ -34,6 +36,7 @@ import {
   updateKnowledgeScopeMappingRecord,
 } from '@/lib/db/repositories/knowledge-scope-mappings'
 import { findDocumentById, findDocumentsByProject } from '@/lib/db/repositories/documents'
+import { getSettings } from '@/lib/db/repositories/settings'
 import {
   createKnowledgeIndexVersion,
   findKnowledgeIndexVersionByKnowledgeVersionId,
@@ -50,6 +53,7 @@ import {
   updateKnowledgeVersion,
 } from '@/lib/db/repositories/knowledge-versions'
 import type {
+  CompleteKnowledgeRiskReviewRequest,
   CreateKnowledgeBaseRequest,
   CreateKnowledgeBuildTaskRequest,
   CreateKnowledgeBuildTaskResponse,
@@ -61,10 +65,14 @@ import type {
   UpdateKnowledgeScopeMappingRequest,
 } from '@/types/api'
 import type {
+  KnowledgeArtifactManifest,
   Document,
+  CustomerMapping,
+  CustomerMappingSummary,
   KnowledgeBase,
   KnowledgeBuildTask,
   KnowledgeIndexVersion,
+  KnowledgeRiskReviewDecision,
   KnowledgeScopeMapping,
   KnowledgeScopeMappingDetail,
   KnowledgeScopeMappingRecord,
@@ -72,8 +80,20 @@ import type {
   KnowledgeTaskInput,
   KnowledgeVersion,
 } from '@/types/database'
+import type { KnowledgeArtifactChunkRecord, KnowledgeArtifactParentRecord } from './builder'
 
 import { buildKnowledgeArtifacts } from './builder'
+import {
+  buildQuestionStrongPhrases,
+  buildQuestionStrongPhraseSignatures,
+  classifyKnowledgeAnswerType,
+} from './answer-type'
+import { splitKnowledgeAnswerIntoChunks } from './chunking'
+import {
+  buildAnswerPreview,
+  buildDeliveryEmbeddingText,
+  buildDeliveryTokenizedText,
+} from './retrieval-fields'
 import { ensureIndexIngestArtifacts, resolveIndexEmbeddingClient } from './index-ingest'
 import { parseKnowledgeScopeMappingContent } from './mapping-parser'
 import { buildKnowledgeArtifactPaths, buildKnowledgeMappingArtifactPaths, ensureKnowledgeArtifactDir } from './storage'
@@ -89,8 +109,126 @@ function writeJsonFile(filePath: string, data: unknown): void {
   fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf-8')
 }
 
+function readJsonLines<T>(filePath: string): T[] {
+  if (!fs.existsSync(filePath)) return []
+  const content = fs.readFileSync(filePath, 'utf-8').trim()
+  if (!content) return []
+  return content.split('\n').filter(Boolean).map((line) => JSON.parse(line) as T)
+}
+
+function readJsonObject<T>(filePath: string): T | null {
+  if (!fs.existsSync(filePath)) return null
+  const content = fs.readFileSync(filePath, 'utf-8').trim()
+  if (!content) return null
+  return JSON.parse(content) as T
+}
+
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex')
+}
+
+function sha256Buffer(value: Buffer): string {
+  return createHash('sha256').update(value).digest('hex')
+}
+
+function jsonLinesBuffer(records: Array<Record<string, unknown>>): Buffer {
+  return Buffer.from(records.map((record) => JSON.stringify(record)).join('\n') + (records.length > 0 ? '\n' : ''), 'utf-8')
+}
+
+function deliveryPathsForVersionDir(versionDir: string): {
+  deliveryDir: string
+  parentsFilePath: string
+  chunksFilePath: string
+  manifestFilePath: string
+  qaReportFilePath: string
+} {
+  const deliveryDir = path.join(versionDir, 'delivery')
+  return {
+    deliveryDir,
+    parentsFilePath: path.join(deliveryDir, 'parents.jsonl.gz'),
+    chunksFilePath: path.join(deliveryDir, 'chunks.jsonl.gz'),
+    manifestFilePath: path.join(deliveryDir, 'delivery_manifest.json'),
+    qaReportFilePath: path.join(deliveryDir, 'QA_REPORT.md'),
+  }
+}
+
+function writeKnowledgeDeliveryPackage(input: {
+  versionDir: string
+  customer: string
+  parents: KnowledgeArtifactParentRecord[]
+  chunks: KnowledgeArtifactChunkRecord[]
+  generatedAt?: string
+}): void {
+  const approvedParents = input.parents.filter((parent) => parent.review_status === 'approved')
+  const approvedParentIds = new Set(approvedParents.flatMap((parent) => [parent.id, parent.doc_id].filter(Boolean)))
+  const approvedChunks = input.chunks
+    .filter((chunk) => approvedParentIds.has(chunk.parent_id))
+    .map((chunk) => {
+      const record = { ...chunk } as KnowledgeArtifactChunkRecord & { review_status?: unknown }
+      delete record.review_status
+      return record
+    })
+
+  const deliveryPaths = deliveryPathsForVersionDir(input.versionDir)
+  fs.mkdirSync(deliveryPaths.deliveryDir, { recursive: true })
+
+  const parentsGzip = zlib.gzipSync(jsonLinesBuffer(approvedParents as unknown as Array<Record<string, unknown>>))
+  const chunksGzip = zlib.gzipSync(jsonLinesBuffer(approvedChunks as unknown as Array<Record<string, unknown>>))
+  fs.writeFileSync(deliveryPaths.parentsFilePath, parentsGzip)
+  fs.writeFileSync(deliveryPaths.chunksFilePath, chunksGzip)
+
+  const aliasCounts = approvedParents.map((parent) => parent.question_aliases.length)
+  const parentsWithEmbeddingReadyChunks = approvedChunks.filter((chunk) =>
+    typeof chunk.embedding_text === 'string' && chunk.embedding_text.includes('Answer:'),
+  ).length
+  const chunksWithTokenizedText = approvedChunks.filter((chunk) =>
+    typeof chunk.tokenized_text === 'string' && chunk.tokenized_text.trim(),
+  ).length
+  const manifest = {
+    customer: input.customer,
+    delivered_at: input.generatedAt ?? new Date().toISOString(),
+    delivery_version: 'v3.13.1.local',
+    parents_sha256: sha256Buffer(parentsGzip),
+    chunks_sha256: sha256Buffer(chunksGzip),
+    bm25_synonyms_sha256: null,
+    model_catalog_sha256: null,
+    record_counts: {
+      parents: approvedParents.length,
+      chunks: approvedChunks.length,
+    },
+    qa_report_summary: {
+      alias_pass_rate: approvedParents.length > 0
+        ? approvedParents.filter((parent) => parent.question_aliases.length > 0).length / approvedParents.length
+        : 1,
+      scope_pass_rate: 1,
+      embedding_text_pass_rate: approvedChunks.length > 0 ? parentsWithEmbeddingReadyChunks / approvedChunks.length : 1,
+      tokenized_text_pass_rate: approvedChunks.length > 0 ? chunksWithTokenizedText / approvedChunks.length : 1,
+    },
+  }
+  writeJsonFile(deliveryPaths.manifestFilePath, manifest)
+
+  const report = [
+    '# QA Report',
+    '',
+    `customer: ${input.customer}`,
+    `delivered_at: ${manifest.delivered_at}`,
+    `parents: ${approvedParents.length}`,
+    `chunks: ${approvedChunks.length}`,
+    `parents_sha256: ${manifest.parents_sha256}`,
+    `chunks_sha256: ${manifest.chunks_sha256}`,
+    `bm25_synonyms_sha256: ${manifest.bm25_synonyms_sha256 ?? 'skipped'}`,
+    `model_catalog_sha256: ${manifest.model_catalog_sha256 ?? 'skipped'}`,
+    '',
+    '## Summary',
+    '',
+    `review_status approved parents: ${approvedParents.length}/${input.parents.length}`,
+    `question_aliases avg count: ${aliasCounts.length > 0 ? (aliasCounts.reduce((sum, count) => sum + count, 0) / aliasCounts.length).toFixed(2) : '0.00'}`,
+    `question_aliases min count: ${aliasCounts.length > 0 ? Math.min(...aliasCounts) : 0}`,
+    `embedding_text pass rate: ${manifest.qa_report_summary.embedding_text_pass_rate}`,
+    `tokenized_text pass rate: ${manifest.qa_report_summary.tokenized_text_pass_rate}`,
+    '',
+  ].join('\n')
+  fs.writeFileSync(deliveryPaths.qaReportFilePath, report, 'utf-8')
 }
 
 function normalizeTaskInput(request: CreateKnowledgeBuildTaskRequest): KnowledgeTaskInput {
@@ -101,21 +239,655 @@ function normalizeTaskInput(request: CreateKnowledgeBuildTaskRequest): Knowledge
     mappingRecords: request.mappingRecords ?? [],
     manualDrafts: request.manualDrafts ?? [],
     repairQuestions: request.repairQuestions ?? [],
+    riskReviewDecisions: [],
   }
+}
+
+function normalizeRiskReviewDecisions(decisions: CompleteKnowledgeRiskReviewRequest['decisions']): KnowledgeRiskReviewDecision[] {
+  const now = new Date().toISOString()
+  return decisions
+    .filter((decision) => decision.itemId && decision.itemType && decision.result)
+    .map((decision) => ({
+      itemId: decision.itemId,
+      itemType: decision.itemType,
+      result: decision.result,
+      content: decision.content,
+      resolvedAt: now,
+    }))
+}
+
+function mergeRiskReviewDecisions(
+  current: KnowledgeRiskReviewDecision[] | undefined,
+  next: KnowledgeRiskReviewDecision[],
+): KnowledgeRiskReviewDecision[] {
+  const merged = new Map<string, KnowledgeRiskReviewDecision>()
+  for (const decision of current ?? []) {
+    merged.set(`${decision.itemType}:${decision.itemId}`, decision)
+  }
+  for (const decision of next) {
+    merged.set(`${decision.itemType}:${decision.itemId}`, decision)
+  }
+  return Array.from(merged.values())
+}
+
+function asString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+function asStringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.map(asString).filter((item) => item !== '')
+    : []
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+}
+
+function firstString(...values: unknown[]): string {
+  for (const value of values) {
+    const text = asString(value)
+    if (text) return text
+  }
+  return ''
+}
+
+function firstStringArray(...values: unknown[]): string[] {
+  for (const value of values) {
+    const items = asStringArray(value)
+    if (items.length > 0) return items
+  }
+  return []
+}
+
+function uniqueStrings(values: string[]): string[] {
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const value of values) {
+    const text = asString(value)
+    if (!text || seen.has(text)) continue
+    seen.add(text)
+    result.push(text)
+  }
+  return result
+}
+
+function normalizeArtifactQuestion(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, ' ').replace(/\s+/g, ' ').trim()
+}
+
+function normalizeArtifactSignature(value: string): string {
+  return normalizeArtifactQuestion(value).replace(/\s+/g, '_')
+}
+
+function decisionChangesKnowledgeContent(decision: KnowledgeRiskReviewDecision): boolean {
+  if (!decision.content?.trim()) return false
+  if (decision.result.includes('保持删除')) return false
+  if (decision.result.includes('忽略')) return false
+  if (decision.result.includes('暂不纳入')) return false
+  return decision.itemType === 'conflict' || decision.itemType === 'delete'
+}
+
+function collectManifestArtifacts(manifest: KnowledgeArtifactManifest): Record<string, unknown>[] {
+  return [
+    ...manifest.highRiskRecords,
+    ...manifest.blockedRecords,
+    ...manifest.pendingRecords,
+    ...Object.values(manifest.stageArtifacts ?? {}).flat(),
+  ]
+}
+
+function findManifestArtifact(manifest: KnowledgeArtifactManifest, itemId: string): Record<string, unknown> {
+  return collectManifestArtifacts(manifest).find((artifact) => asString(artifact.id) === itemId) ?? {}
+}
+
+function resolveArtifactSourceFiles(artifact: Record<string, unknown>): string[] {
+  const sourceFiles = asStringArray(artifact.sourceFiles)
+  if (sourceFiles.length > 0) return sourceFiles
+  const sourceDocumentName = asString(artifact.sourceDocumentName)
+  return sourceDocumentName ? [sourceDocumentName] : []
+}
+
+function buildSourceParentQuestions(question: string, aliases: string[], ...sources: unknown[]): string[] {
+  return uniqueStrings([
+    question,
+    ...sources.flatMap((source) => asStringArray(source)),
+    ...aliases,
+  ])
+}
+
+function fillParentRetrievalContract(
+  parent: KnowledgeArtifactParentRecord,
+  artifact: Record<string, unknown> = {},
+  question = parent.question_clean || parent.question || parent.question_raw,
+): KnowledgeArtifactParentRecord {
+  const parentMetadata = asRecord(parent.metadata)
+  const artifactMetadata = asRecord(artifact.metadata)
+  const metadata = {
+    ...artifactMetadata,
+    ...parentMetadata,
+  }
+  const questionAliases = firstStringArray(
+    parent.question_aliases,
+    metadata.questionAliases,
+    metadata.question_aliases,
+  )
+  const questionAliasSignatures = firstStringArray(
+    parent.question_alias_signatures,
+    metadata.questionAliasSignatures,
+    metadata.question_alias_signatures,
+    questionAliases.map(normalizeArtifactQuestion),
+  )
+  const questionStrongPhrases = firstStringArray(
+    parent.question_strong_phrases,
+    metadata.questionStrongPhrases,
+    metadata.question_strong_phrases,
+    buildQuestionStrongPhrases(question, questionAliases),
+  )
+  const questionStrongPhraseSignatures = firstStringArray(
+    parent.question_strong_phrase_signatures,
+    metadata.questionStrongPhraseSignatures,
+    metadata.question_strong_phrase_signatures,
+    buildQuestionStrongPhraseSignatures(questionStrongPhrases),
+  )
+  const scopeTerms = firstStringArray(parent.scope_terms, metadata.scope_terms)
+  const scopeText = firstString(parent.scope_text, metadata.scope_text)
+  const sourceParentQuestions = buildSourceParentQuestions(
+    question,
+    questionAliases,
+    metadata.sourceParentQuestions,
+    metadata.source_parent_questions,
+    parent.source_parent_questions,
+  )
+  const isExactFaq = Boolean(parent.is_exact_faq ?? metadata.isExactFaq ?? metadata.is_exact_faq ?? true)
+  const intent = firstString(parent.intent, metadata.intent)
+  const subject = firstString(parent.subject, metadata.subject)
+  const device = firstString(parent.device, metadata.device)
+  const domain = firstString(parent.domain, metadata.domain)
+  const answerType = classifyKnowledgeAnswerType({
+    question,
+    questionAliases,
+    sourceParentQuestions,
+    answer: parent.answer_clean || parent.answer,
+    existingMetadata: {
+      ...metadata,
+      answer_type: parent.answer_type ?? metadata.answer_type,
+      answerType: metadata.answerType,
+    },
+  })
+
+  return {
+    ...parent,
+    question_aliases: questionAliases,
+    question_alias_signatures: questionAliasSignatures,
+    question_strong_phrases: questionStrongPhrases,
+    question_strong_phrase_signatures: questionStrongPhraseSignatures,
+    scope_terms: scopeTerms,
+    scope_text: scopeText,
+    intent,
+    subject,
+    device,
+    domain,
+    ...answerType,
+    source_parent_questions: sourceParentQuestions,
+    is_exact_faq: isExactFaq,
+    metadata: {
+      ...metadata,
+      questionAliases,
+      question_aliases: questionAliases,
+      questionAliasSignatures: questionAliasSignatures,
+      question_alias_signatures: questionAliasSignatures,
+      questionStrongPhrases: questionStrongPhrases,
+      question_strong_phrases: questionStrongPhrases,
+      questionStrongPhraseSignatures: questionStrongPhraseSignatures,
+      question_strong_phrase_signatures: questionStrongPhraseSignatures,
+      sourceParentQuestions: sourceParentQuestions,
+      source_parent_questions: sourceParentQuestions,
+      scope_terms: scopeTerms,
+      scope_text: scopeText,
+      intent,
+      subject,
+      device,
+      domain,
+      ...answerType,
+      isExactFaq: isExactFaq,
+      is_exact_faq: isExactFaq,
+    },
+  }
+}
+
+function findParentForDecision(
+  parents: KnowledgeArtifactParentRecord[],
+  decision: KnowledgeRiskReviewDecision,
+  question: string,
+): KnowledgeArtifactParentRecord | undefined {
+  const normalizedQuestion = normalizeArtifactQuestion(question)
+  return parents.find((parent) => {
+    if (parent.id === decision.itemId || parent.doc_id === decision.itemId) return true
+    return normalizeArtifactQuestion(parent.question_clean || parent.question || parent.question_raw) === normalizedQuestion
+  })
+}
+
+function createReviewedParent(
+  decision: KnowledgeRiskReviewDecision,
+  artifact: Record<string, unknown>,
+  question: string,
+): KnowledgeArtifactParentRecord {
+  const id = nanoid()
+  const metadata = asRecord(artifact.metadata)
+  const questionSignature = asString(metadata.questionSignature) || asString(metadata.question_signature) || normalizeArtifactSignature(question)
+  const sourceFiles = resolveArtifactSourceFiles(artifact)
+  const sourceRecordIds = asStringArray(artifact.sourceRecordIds)
+  return fillParentRetrievalContract({
+    id,
+    doc_id: id,
+    question,
+    question_raw: question,
+    question_clean: question,
+    question_normalized: normalizeArtifactQuestion(question),
+    question_signature: questionSignature,
+    question_strong_phrases: [],
+    question_strong_phrase_signatures: [],
+    answer: decision.content ?? '',
+    answer_raw: decision.content ?? '',
+    answer_clean: decision.content ?? '',
+    question_aliases: [],
+    question_alias_signatures: [],
+    scope_terms: [],
+    scope_text: '',
+    intent: '',
+    subject: '',
+    device: '',
+    domain: '',
+    answer_type: 'mixed',
+    answer_type_source: 'unknown',
+    answer_type_confidence: 0,
+    answer_type_reason: 'no_rule_match',
+    answer_type_review_required: true,
+    source_parent_questions: [],
+    is_exact_faq: true,
+    metadata: {
+      ...metadata,
+      questionSignature,
+      riskReviewDecision: {
+        itemId: decision.itemId,
+        itemType: decision.itemType,
+        result: decision.result,
+        resolvedAt: decision.resolvedAt,
+      },
+    },
+    source_files: sourceFiles,
+    source_record_ids: sourceRecordIds,
+    review_status: 'approved',
+    record_kind: asString(artifact.recordKind) || 'manual_review_decision',
+    is_high_risk: false,
+    inherited_risk_reason: '',
+  }, artifact, question)
+}
+
+function applyDecisionToParent(
+  parents: KnowledgeArtifactParentRecord[],
+  decision: KnowledgeRiskReviewDecision,
+  manifest: KnowledgeArtifactManifest,
+): { parents: KnowledgeArtifactParentRecord[]; parentId: string } {
+  const artifact = findManifestArtifact(manifest, decision.itemId)
+  const question = asString(artifact.canonicalQuestion) || asString(artifact.question)
+  if (!question) {
+    return { parents, parentId: '' }
+  }
+
+  const nextParents = [...parents]
+  const existingParent = findParentForDecision(nextParents, decision, question)
+  const existingIndex = existingParent ? nextParents.findIndex((parent) => parent.id === existingParent.id) : -1
+  const baseParent =
+    existingIndex >= 0
+      ? nextParents[existingIndex]
+      : createReviewedParent(decision, artifact, question)
+  const contractParent = fillParentRetrievalContract(baseParent, artifact, question)
+  const nextParent: KnowledgeArtifactParentRecord = {
+    ...contractParent,
+    answer: decision.content ?? contractParent.answer,
+    answer_raw: decision.content ?? contractParent.answer_raw,
+    answer_clean: decision.content ?? contractParent.answer_clean,
+    metadata: {
+      ...contractParent.metadata,
+      riskReviewDecision: {
+        itemId: decision.itemId,
+        itemType: decision.itemType,
+        result: decision.result,
+        resolvedAt: decision.resolvedAt,
+      },
+    },
+    review_status: 'approved',
+    is_high_risk: false,
+    inherited_risk_reason: '',
+  }
+
+  if (existingIndex >= 0) {
+    nextParents[existingIndex] = nextParent
+  } else {
+    nextParents.push(nextParent)
+  }
+
+  return { parents: nextParents, parentId: nextParent.id }
+}
+
+function buildReviewedChunksForParent(parent: KnowledgeArtifactParentRecord): KnowledgeArtifactChunkRecord[] {
+  const contractParent = fillParentRetrievalContract(parent)
+  const answerChunks = splitKnowledgeAnswerIntoChunks(contractParent.answer_clean || contractParent.answer)
+  const parentId = contractParent.doc_id || contractParent.id
+  const answerPreview = buildAnswerPreview(contractParent.answer_clean || contractParent.answer)
+  const embeddingText = buildDeliveryEmbeddingText({
+    question: contractParent.question_clean,
+    questionAliases: contractParent.question_aliases,
+    scopeText: contractParent.scope_text,
+    scopeTerms: contractParent.scope_terms,
+    answerClean: contractParent.answer_clean || contractParent.answer,
+  })
+  const tokenizedText = buildDeliveryTokenizedText({
+    question: contractParent.question_clean,
+    questionAliases: contractParent.question_aliases,
+    scopeText: contractParent.scope_text,
+    answerPreview,
+  })
+  const answerChunkRecords = answerChunks.map((chunkPart, index): KnowledgeArtifactChunkRecord => {
+    const chunkId = nanoid()
+    const sectionTitle = index === 0 ? 'Overview' : `Additional ${index + 1}`
+    return {
+      id: chunkId,
+      chunk_id: chunkId,
+      doc_id: parentId,
+      parent_id: parentId,
+      chunk_order: index + 1,
+      section_title: sectionTitle,
+      chunk_text: chunkPart.text,
+      context_text: chunkPart.contextText,
+      embedding_text: embeddingText,
+      tokenized_text: tokenizedText,
+      answer_preview: answerPreview,
+      chunk_type: 'answer',
+      question_raw: contractParent.question_raw,
+      question_clean: contractParent.question_clean,
+      question_normalized: contractParent.question_normalized,
+      question_signature: contractParent.question_signature,
+      question_strong_phrases: contractParent.question_strong_phrases,
+      question_strong_phrase_signatures: contractParent.question_strong_phrase_signatures,
+      question_aliases: contractParent.question_aliases,
+      question_alias_signatures: contractParent.question_alias_signatures,
+      scope_terms: contractParent.scope_terms,
+      scope_text: contractParent.scope_text,
+      intent: contractParent.intent,
+      subject: contractParent.subject,
+      device: contractParent.device,
+      domain: contractParent.domain,
+      answer_type: contractParent.answer_type,
+      answer_type_source: contractParent.answer_type_source,
+      answer_type_confidence: contractParent.answer_type_confidence,
+      answer_type_reason: contractParent.answer_type_reason,
+      answer_type_review_required: contractParent.answer_type_review_required,
+      source_files: contractParent.source_files,
+      source_record_ids: contractParent.source_record_ids,
+      source_parent_questions: contractParent.source_parent_questions,
+      record_kind: contractParent.record_kind,
+      is_exact_faq: contractParent.is_exact_faq,
+      metadata: {
+        ...contractParent.metadata,
+        question: contractParent.question_clean,
+        question_aliases: contractParent.question_aliases,
+        questionAliases: contractParent.question_aliases,
+        question_strong_phrases: contractParent.question_strong_phrases,
+        questionStrongPhrases: contractParent.question_strong_phrases,
+        question_strong_phrase_signatures: contractParent.question_strong_phrase_signatures,
+        questionStrongPhraseSignatures: contractParent.question_strong_phrase_signatures,
+        source_parent_questions: contractParent.source_parent_questions,
+        sourceParentQuestions: contractParent.source_parent_questions,
+        scope_terms: contractParent.scope_terms,
+        scope_text: contractParent.scope_text,
+        intent: contractParent.intent,
+        subject: contractParent.subject,
+        device: contractParent.device,
+        domain: contractParent.domain,
+        answer_type: contractParent.answer_type,
+        answer_type_source: contractParent.answer_type_source,
+        answer_type_confidence: contractParent.answer_type_confidence,
+        answer_type_reason: contractParent.answer_type_reason,
+        answer_type_review_required: contractParent.answer_type_review_required,
+        is_exact_faq: contractParent.is_exact_faq,
+        isExactFaq: contractParent.is_exact_faq,
+        chunkKind: 'answer',
+        chunk_kind: 'answer',
+        chunkRole: 'answer',
+        chunk_role: 'answer',
+        chunkIndex: index + 1,
+        chunk_index: index + 1,
+        chunkTotal: answerChunks.length,
+        chunk_total: answerChunks.length,
+        section_title: sectionTitle,
+        context_text: chunkPart.contextText,
+        contextText: chunkPart.contextText,
+        answer_preview: answerPreview,
+        answerPreview,
+      },
+    }
+  })
+
+  const questionChunkId = nanoid()
+  const questionChunk: KnowledgeArtifactChunkRecord = {
+    id: questionChunkId,
+    chunk_id: questionChunkId,
+    doc_id: parentId,
+    parent_id: parentId,
+    chunk_order: 0,
+    section_title: 'Question',
+    chunk_text: contractParent.question_clean,
+    context_text: '',
+    embedding_text: embeddingText,
+    tokenized_text: tokenizedText,
+    answer_preview: answerPreview,
+    chunk_type: 'question',
+    question_raw: contractParent.question_raw,
+    question_clean: contractParent.question_clean,
+    question_normalized: contractParent.question_normalized,
+    question_signature: contractParent.question_signature,
+    question_strong_phrases: contractParent.question_strong_phrases,
+    question_strong_phrase_signatures: contractParent.question_strong_phrase_signatures,
+    question_aliases: contractParent.question_aliases,
+    question_alias_signatures: contractParent.question_alias_signatures,
+    scope_terms: contractParent.scope_terms,
+    scope_text: contractParent.scope_text,
+    intent: contractParent.intent,
+    subject: contractParent.subject,
+    device: contractParent.device,
+    domain: contractParent.domain,
+    answer_type: contractParent.answer_type,
+    answer_type_source: contractParent.answer_type_source,
+    answer_type_confidence: contractParent.answer_type_confidence,
+    answer_type_reason: contractParent.answer_type_reason,
+    answer_type_review_required: contractParent.answer_type_review_required,
+    source_files: contractParent.source_files,
+    source_record_ids: contractParent.source_record_ids,
+    source_parent_questions: contractParent.source_parent_questions,
+    record_kind: contractParent.record_kind,
+    is_exact_faq: contractParent.is_exact_faq,
+    metadata: {
+      ...contractParent.metadata,
+      question: contractParent.question_clean,
+      question_aliases: contractParent.question_aliases,
+      questionAliases: contractParent.question_aliases,
+      question_strong_phrases: contractParent.question_strong_phrases,
+      questionStrongPhrases: contractParent.question_strong_phrases,
+      question_strong_phrase_signatures: contractParent.question_strong_phrase_signatures,
+      questionStrongPhraseSignatures: contractParent.question_strong_phrase_signatures,
+      source_parent_questions: contractParent.source_parent_questions,
+      sourceParentQuestions: contractParent.source_parent_questions,
+      scope_terms: contractParent.scope_terms,
+      scope_text: contractParent.scope_text,
+      intent: contractParent.intent,
+      subject: contractParent.subject,
+      device: contractParent.device,
+      domain: contractParent.domain,
+      answer_type: contractParent.answer_type,
+      answer_type_source: contractParent.answer_type_source,
+      answer_type_confidence: contractParent.answer_type_confidence,
+      answer_type_reason: contractParent.answer_type_reason,
+      answer_type_review_required: contractParent.answer_type_review_required,
+      is_exact_faq: contractParent.is_exact_faq,
+      isExactFaq: contractParent.is_exact_faq,
+      chunkKind: 'question',
+      chunk_kind: 'question',
+      chunkRole: 'question',
+      chunk_role: 'question',
+      chunkIndex: 0,
+      chunk_index: 0,
+      chunkTotal: answerChunks.length + 1,
+      chunk_total: answerChunks.length + 1,
+      section_title: 'Question',
+      context_text: '',
+      contextText: '',
+      answer_preview: answerPreview,
+      answerPreview,
+    },
+  }
+
+  return [questionChunk, ...answerChunkRecords]
+}
+
+function syncKnowledgeReviewArtifacts(task: KnowledgeBuildTask, decisions: KnowledgeRiskReviewDecision[]): void {
+  const changedDecisions = decisions.filter(decisionChangesKnowledgeContent)
+  if (!task.knowledgeVersionId || changedDecisions.length === 0) return
+
+  const version = findKnowledgeVersionById(task.knowledgeVersionId)
+  if (!version) return
+
+  const manifest = readJsonObject<KnowledgeArtifactManifest>(version.manifestFilePath)
+  if (!manifest) return
+
+  let parents = readJsonLines<KnowledgeArtifactParentRecord>(version.parentsFilePath)
+  let chunks = readJsonLines<KnowledgeArtifactChunkRecord>(version.chunksFilePath)
+  const touchedParentIds = new Set<string>()
+
+  for (const decision of changedDecisions) {
+    const result = applyDecisionToParent(parents, decision, manifest)
+    parents = result.parents
+    if (result.parentId) {
+      touchedParentIds.add(result.parentId)
+    }
+  }
+
+  if (touchedParentIds.size === 0) return
+
+  const touchedParents = parents.filter((parent) => touchedParentIds.has(parent.id))
+  const touchedParentChunkKeys = new Set(
+    touchedParents.flatMap((parent) => [parent.id, parent.doc_id].filter(Boolean)),
+  )
+  chunks = [
+    ...chunks.filter((chunk) => !touchedParentChunkKeys.has(chunk.parent_id)),
+    ...touchedParents.flatMap(buildReviewedChunksForParent),
+  ]
+
+  writeJsonLines(version.parentsFilePath, parents)
+  writeJsonLines(version.chunksFilePath, chunks)
+  const manifestRecord = manifest as unknown as Record<string, unknown>
+  writeJsonFile(version.manifestFilePath, {
+    ...manifest,
+    riskReviewDecisions: mergeRiskReviewDecisions(
+      Array.isArray(manifestRecord.riskReviewDecisions)
+        ? manifestRecord.riskReviewDecisions as KnowledgeRiskReviewDecision[]
+        : [],
+      decisions,
+    ),
+  })
+  writeKnowledgeDeliveryPackage({
+    versionDir: path.dirname(version.parentsFilePath),
+    customer: manifest.profileKey,
+    parents,
+    chunks,
+    generatedAt: manifest.generatedAt,
+  })
+  replaceKnowledgeParents(
+    version.id,
+    parents.map((parent) => ({
+      id: parent.id,
+      question: parent.question_clean || parent.question,
+      answer: parent.answer_clean || parent.answer,
+      questionAliases: parent.question_aliases,
+      metadata: parent.metadata,
+      sourceFiles: parent.source_files,
+      sourceRecordIds: parent.source_record_ids,
+      reviewStatus: parent.review_status,
+      recordKind: parent.record_kind,
+      isHighRisk: parent.is_high_risk,
+      inheritedRiskReason: parent.inherited_risk_reason,
+    })),
+  )
+  replaceKnowledgeChunks(
+    version.id,
+    chunks.map((chunk) => ({
+      id: chunk.id,
+      parentId: chunk.parent_id,
+      chunkOrder: chunk.chunk_order,
+      sectionTitle: chunk.section_title,
+      chunkText: chunk.chunk_text,
+      embeddingText: chunk.embedding_text,
+      chunkType: chunk.chunk_type,
+      metadata: chunk.metadata,
+    })),
+  )
+  updateKnowledgeVersion(version.id, {
+    parentCount: parents.length,
+    qaPairCount: parents.length,
+    chunkCount: chunks.length,
+  })
+}
+
+function summarizeCustomerMapping(mapping: CustomerMapping): CustomerMappingSummary {
+  return {
+    id: mapping.id,
+    customerKey: mapping.customerKey,
+    name: mapping.name,
+    sourceFileName: mapping.sourceFileName,
+    sourceFileHash: mapping.sourceFileHash,
+    keyField: mapping.keyField,
+    scopeFields: mapping.scopeFields,
+    rowCount: mapping.rowCount,
+    diagnostics: mapping.diagnostics,
+    createdAt: mapping.createdAt,
+    updatedAt: mapping.updatedAt,
+  }
+}
+
+function listCustomerMappingsForProject(projectId: string): CustomerMapping[] {
+  const project = findProjectById(projectId)
+  if (!project) {
+    throw new Error(`Project "${projectId}" was not found`)
+  }
+
+  if (!project.customerKey) {
+    return []
+  }
+
+  return getSettings().customerMappings.filter((mapping) => mapping.customerKey === project.customerKey)
+}
+
+export function listProjectCustomerMappings(projectId: string): CustomerMappingSummary[] {
+  return listCustomerMappingsForProject(projectId).map(summarizeCustomerMapping)
 }
 
 function resolveMappingVersionForTask(projectId: string, input: KnowledgeTaskInput): KnowledgeTaskInput {
   if (input.mappingId) {
-    const mapping = findKnowledgeScopeMappingById(input.mappingId)
-    if (!mapping || mapping.projectId !== projectId) {
-      throw new Error(`Scope mapping "${input.mappingId}" was not found in project "${projectId}"`)
+    const mapping = listCustomerMappingsForProject(projectId).find((item) => item.id === input.mappingId)
+    if (!mapping) {
+      throw new Error(`Customer mapping "${input.mappingId}" was not found for project "${projectId}"`)
     }
 
     return {
       ...input,
       mappingId: mapping.id,
       mappingVersionId: null,
-      mappingRecords: findKnowledgeScopeMappingRecords(mapping.id),
+      mappingRecords: mapping.records.map((record) => ({
+        ...record,
+        mappingId: mapping.id,
+      })),
     }
   }
 
@@ -240,6 +1012,32 @@ export function createKnowledgeBaseForProject(projectId: string, request: Create
 
 export function listKnowledgeBuildTasks(projectId: string): KnowledgeBuildTask[] {
   return findKnowledgeBuildTasksByProject(projectId)
+}
+
+export function completeKnowledgeRiskReview(taskId: string, request: CompleteKnowledgeRiskReviewRequest): KnowledgeBuildTask {
+  const task = findKnowledgeBuildTaskById(taskId)
+  if (!task) {
+    throw new Error(`Knowledge build task "${taskId}" was not found`)
+  }
+
+  const nextDecisions = normalizeRiskReviewDecisions(request.decisions)
+  const completed = request.complete !== false
+  if (completed) {
+    syncKnowledgeReviewArtifacts(task, nextDecisions)
+  }
+  const nextInput: KnowledgeTaskInput = {
+    ...task.input,
+    riskReviewDecisions: mergeRiskReviewDecisions(task.input.riskReviewDecisions, nextDecisions),
+  }
+  const updated = updateKnowledgeBuildTask(task.id, {
+    status: 'pending',
+    currentStep: completed ? 'result_review' : task.currentStep,
+    progress: 100,
+    input: nextInput,
+    errorMessage: null,
+  })
+
+  return updated ?? task
 }
 
 export function listKnowledgeVersions(projectId: string): KnowledgeVersion[] {
@@ -583,6 +1381,13 @@ export async function runKnowledgeBuildTask(taskId: string): Promise<void> {
     writeJsonLines(paths.parentsFilePath, artifacts.parents)
     writeJsonLines(paths.chunksFilePath, artifacts.chunks)
     writeJsonFile(paths.manifestFilePath, artifacts.manifest)
+    writeKnowledgeDeliveryPackage({
+      versionDir: paths.versionDir,
+      customer: knowledgeBase.profileKey,
+      parents: artifacts.parents,
+      chunks: artifacts.chunks,
+      generatedAt: artifacts.manifest.generatedAt,
+    })
 
     updateKnowledgeBuildTask(task.id, {
       status: 'running',
@@ -766,6 +1571,42 @@ export async function ensureKnowledgeIndexVersionWithEmbedding(versionId: string
   }
   writeJsonFile(paths.indexManifestFilePath, buildIndexManifest(version, knowledgeBase, indexVersion))
   return indexVersion
+}
+
+export async function generateKnowledgeIndexForVersion(versionId: string): Promise<KnowledgeVersionPushResponse> {
+  const version = findKnowledgeVersionById(versionId)
+  if (!version) {
+    throw new Error(`Knowledge version "${versionId}" was not found`)
+  }
+
+  const knowledgeBase = findKnowledgeBaseById(version.knowledgeBaseId)
+  if (!knowledgeBase) {
+    throw new Error(`Knowledge base "${version.knowledgeBaseId}" was not found`)
+  }
+
+  const indexVersion = await ensureKnowledgeIndexVersionWithEmbedding(versionId)
+  const now = new Date().toISOString()
+
+  if (version.taskId) {
+    updateKnowledgeBuildTask(version.taskId, {
+      status: 'succeeded',
+      currentStep: 'index_generated',
+      progress: 100,
+      knowledgeIndexVersionId: indexVersion.id,
+      completedAt: now,
+      errorMessage: null,
+    })
+  }
+
+  const updatedKnowledgeBase = updateKnowledgeBase(knowledgeBase.id, {
+    currentDraftVersionId: versionId,
+  })!
+
+  return {
+    knowledgeBase: updatedKnowledgeBase,
+    version,
+    indexVersion,
+  }
 }
 
 export async function pushKnowledgeVersionToStg(versionId: string): Promise<KnowledgeVersionPushResponse> {

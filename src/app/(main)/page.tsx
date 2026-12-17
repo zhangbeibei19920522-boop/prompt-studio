@@ -10,6 +10,7 @@ import {
   ChevronLeft,
   FileText,
   FlaskConical,
+  LineChart,
   Plus,
   Search,
   Settings2,
@@ -30,6 +31,7 @@ import { PromptEditor } from "@/components/prompt/prompt-editor"
 import { PromptPreview } from "@/components/prompt/prompt-preview"
 import { VersionHistory } from "@/components/prompt/version-history"
 import { CreateProjectDialog } from "@/components/project/create-project-dialog"
+import { SentimentAgentPanel } from "@/components/sentiment-agent/sentiment-agent-panel"
 import {
   TestSuiteConfigDrawer,
   type TestSuiteConfigSubmitPayload,
@@ -92,7 +94,7 @@ import type {
   TestSuiteRunProgress,
 } from "@/types/database"
 
-type ModuleId = "home" | "prompt" | "test" | "audit" | "knowledge" | "memory" | "settings"
+type ModuleId = "home" | "sentiment" | "prompt" | "test" | "audit" | "knowledge" | "memory" | "settings"
 type PromptCanvasMode = "empty" | "preview" | "edit" | "history"
 type TestCanvasView = "list" | "detail"
 type TestCanvasSection = "full-flow" | "unit"
@@ -748,7 +750,9 @@ export default function MainPage() {
     refreshRunningTestSuiteProgress,
   ])
 
-  const handleCreateProject = async (data: Omit<Project, "id" | "createdAt" | "updatedAt">) => {
+  const handleCreateProject = async (
+    data: Omit<Project, "id" | "createdAt" | "updatedAt" | "customerKey"> & { customerKey?: string },
+  ) => {
     try {
       const created = await projectsApi.create(data)
       setProjects((prev) => [...prev, created])
@@ -1159,12 +1163,20 @@ export default function MainPage() {
     { id: "new-prompt", title: "新建 Prompt", description: "打开 Prompt 模块并创建空白资产" },
     { id: "new-test-suite", title: "新建测试集", description: "打开右侧抽屉并配置测试集" },
     { id: "new-audit-job", title: "新建质检任务", description: "打开质检模块并开始上传文件" },
+    { id: "open-sentiment-agent", title: "Sentiment analysis Agent", description: "打开客服主管分析 Agent" },
     { id: "open-knowledge", title: "知识库", description: "打开知识库模块查看和上传文档" },
     { id: "open-memory", title: "记忆", description: "打开当前项目的记忆管理" },
     { id: "open-settings", title: "设置", description: "打开设置模块或跳转完整设置页" },
   ]
 
   const workspaceModules: WorkspaceModuleItem[] = [
+    {
+      id: "sentiment",
+      label: "Sentiment analysis Agent",
+      description: "客服主管分析 Demo",
+      icon: <LineChart className="size-4" />,
+      active: activeModuleId === "sentiment",
+    },
     {
       id: "prompt",
       label: "Prompt",
@@ -1760,7 +1772,7 @@ export default function MainPage() {
           />
         ) : knowledgeCanvasView === "versions" ? (
           <KnowledgeAutomationPanel
-            key={knowledgeCanvasView}
+            key={`${knowledgeCanvasView}:${currentProject?.id ?? "none"}`}
             projectId={currentProject?.id ?? null}
             projectName={currentProject?.name ?? "当前项目"}
             section="versions"
@@ -1772,7 +1784,7 @@ export default function MainPage() {
           />
         ) : (
           <KnowledgeAutomationPanel
-            key={knowledgeCanvasView}
+            key={`${knowledgeCanvasView}:${currentProject?.id ?? "none"}`}
             projectId={currentProject?.id ?? null}
             projectName={currentProject?.name ?? "当前项目"}
             section="tasks"
@@ -1894,10 +1906,18 @@ export default function MainPage() {
     )
   }
 
+  function renderSentimentAgentCanvas() {
+    return (
+      <SentimentAgentPanel projectName={currentProject?.name ?? "Prompt Studio"} />
+    )
+  }
+
   function renderModuleBody() {
     switch (activeModuleId) {
       case "home":
         return renderHomeModule()
+      case "sentiment":
+        return renderSentimentAgentCanvas()
       case "prompt":
         return renderPromptCanvas()
       case "test":
@@ -2049,6 +2069,9 @@ export default function MainPage() {
               return
             case "new-audit-job":
               handleNewConversationAuditJob()
+              return
+            case "open-sentiment-agent":
+              openModule("sentiment")
               return
             case "open-knowledge":
               openModule("knowledge")

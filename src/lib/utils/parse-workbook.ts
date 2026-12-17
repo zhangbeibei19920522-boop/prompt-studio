@@ -12,6 +12,13 @@ function normalizeCellValue(value: unknown): string {
   return String(value).trim()
 }
 
+function serializeCellValue(value: unknown): string {
+  return normalizeCellValue(value)
+    .replace(/\\/g, '\\\\')
+    .replace(/\r\n|\r|\n/g, '\\n')
+    .replace(/\|/g, '\\|')
+}
+
 export function parseWorkbookBuffer(buffer: Buffer): string {
   const workbook = XLSX.read(buffer, { type: 'buffer' })
   const sections: string[] = []
@@ -30,7 +37,7 @@ export function parseWorkbookBuffer(buffer: Buffer): string {
     })
 
     for (const row of rows) {
-      const cells = row.map(normalizeCellValue)
+      const cells = row.map(serializeCellValue)
       while (cells.length > 0 && !cells[cells.length - 1]) {
         cells.pop()
       }

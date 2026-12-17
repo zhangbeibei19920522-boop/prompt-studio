@@ -144,7 +144,145 @@ describe("executeRuntimeToolCalls", () => {
     })
   })
 
-  it("adds latest knowledge matches, links, and evidence to supervisor guidance calls", async () => {
+  it("injects same-batch prior results into a chained knowledge match call", async () => {
+    let capturedInput: Record<string, unknown> | undefined
+    const evidence = [{ id: "ev1", text: "Customer waited too long", riskTags: ["frt_breach"] }]
+    const knowledge = [{ knowledgeId: "kn1", title: "FRT acknowledgement" }]
+    const conversationsTool: RuntimeTool = {
+      name: "query_conversations",
+      description: "Fetch conversations",
+      async execute() {
+        return {
+          toolCallId: "call-evidence",
+          toolName: "query_conversations",
+          status: "ready",
+          summary: "ok",
+          data: evidence,
+          evidence,
+          limitations: [],
+          nextSuggestions: [],
+        }
+      },
+    }
+    const knowledgeTool: RuntimeTool = {
+      name: "search_knowledge",
+      description: "Search knowledge",
+      async execute() {
+        return {
+          toolCallId: "call-knowledge",
+          toolName: "search_knowledge",
+          status: "ready",
+          summary: "ok",
+          data: knowledge,
+          limitations: [],
+          nextSuggestions: [],
+        }
+      },
+    }
+    const matchingTool: RuntimeTool = {
+      name: "analyze_knowledge_match",
+      description: "Match knowledge to evidence",
+      async execute(input) {
+        capturedInput = input
+        return {
+          toolCallId: "call-match",
+          toolName: "analyze_knowledge_match",
+          status: "ready",
+          summary: "matched",
+          data: { matches: [], links: [] },
+          limitations: [],
+          nextSuggestions: [],
+        }
+      },
+    }
+
+    // 关键：toolTrace 初始为空，三个工具在同一批 toolCalls[] 里串联调用。
+    // 修复前 analyze_knowledge_match 拿不到同批前序结果而降级。
+    await executeRuntimeToolCalls({
+      state: createState({ toolTrace: [] }),
+      tools: [conversationsTool, knowledgeTool, matchingTool],
+      toolCalls: [
+        { id: "call-evidence", name: "query_conversations", input: {} },
+        { id: "call-knowledge", name: "search_knowledge", input: {} },
+        { id: "call-match", name: "analyze_knowledge_match", input: {} },
+      ],
+      now: "2026-05-26T10:00:00.000Z",
+    })
+
+    expect(capturedInput).toMatchObject({
+      evidence_set: evidence,
+      knowledge_hits: knowledge,
+    })
+  })
+
+  it("adds latest conversation windows to knowledge matching calls", async () => {
+    let capturedInput: Record<string, unknown> | undefined
+    const evidence = [{ id: "ev1", conversationId: "conv-1", text: "Can you check my account status?" }]
+    const conversationWindows = [{
+      conversationId: "conv-1",
+      agent: "Alice",
+      turns: [
+        { turnIndex: 0, speaker: "customer", textMasked: "Can you check my account status?" },
+        { turnIndex: 1, speaker: "agent", textMasked: "Your account is active." },
+      ],
+    }]
+    const knowledge = [{ knowledgeId: "kn1", title: "Identity verification" }]
+    const matchingTool: RuntimeTool = {
+      name: "analyze_knowledge_match",
+      description: "Match knowledge to evidence",
+      async execute(input) {
+        capturedInput = input
+        return {
+          toolCallId: "call-match",
+          toolName: "analyze_knowledge_match",
+          status: "ready",
+          summary: "matched",
+          data: { matches: [], links: [] },
+          limitations: [],
+          nextSuggestions: [],
+        }
+      },
+    }
+
+    await executeRuntimeToolCalls({
+      state: createState({
+        toolTrace: [
+          {
+            sequence: 1,
+            durationMs: 1,
+            toolCall: { id: "call-evidence", name: "query_conversations", input: {} },
+            result: toolResult({
+              toolCallId: "call-evidence",
+              toolName: "query_conversations",
+              evidence,
+              conversationWindows,
+            }),
+          },
+          {
+            sequence: 2,
+            durationMs: 1,
+            toolCall: { id: "call-knowledge", name: "search_knowledge", input: {} },
+            result: toolResult({
+              toolCallId: "call-knowledge",
+              toolName: "search_knowledge",
+              data: knowledge,
+            }),
+          },
+        ],
+      }),
+      tools: [matchingTool],
+      toolCalls: [{ id: "call-match", name: "analyze_knowledge_match", input: {} }],
+      now: "2026-05-26T10:00:00.000Z",
+    })
+
+    expect(capturedInput).toMatchObject({
+      evidence_set: evidence,
+      conversation_windows: conversationWindows,
+      knowledge_hits: knowledge,
+    })
+  })
+
+  it("adds latest knowledge matches, rule checks, windows, links, and evidence to supervisor guidance calls", async () => {
     let capturedInput: Record<string, unknown> | undefined
     const guidanceTool: RuntimeTool = {
       name: "generate_supervisor_guidance",
@@ -165,6 +303,8 @@ describe("executeRuntimeToolCalls", () => {
     const evidence = [{ id: "ev1", text: "Customer waited too long", riskTags: ["frt_breach"] }]
     const matches = [{ knowledgeId: "kn1", title: "FRT acknowledgement", evidenceRefs: ["ev1"] }]
     const links = [{ linkId: "link1", knowledgeId: "kn1", evidenceId: "ev1" }]
+    const ruleChecks = [{ ruleId: "rule:kn1", conversationId: "conv-1", status: "violation", evidenceRefs: ["ev1"] }]
+    const candidateWindows = [{ windowId: "window:kn1:conv-1:1", conversationId: "conv-1", matchedRuleId: "rule:kn1" }]
 
     await executeRuntimeToolCalls({
       state: createState({
@@ -186,7 +326,7 @@ describe("executeRuntimeToolCalls", () => {
             result: toolResult({
               toolCallId: "call-match",
               toolName: "analyze_knowledge_match",
-              data: { matches, links },
+              data: { matches, links, ruleChecks, candidateWindows },
             }),
           },
         ],
@@ -200,6 +340,8 @@ describe("executeRuntimeToolCalls", () => {
       evidence_set: evidence,
       knowledge_matches: matches,
       knowledge_evidence_links: links,
+      rule_checks: ruleChecks,
+      candidate_windows: candidateWindows,
     })
   })
 })
@@ -253,6 +395,8 @@ describe("assembleAnswerContext", () => {
               data: {
                 matches: [{ ruleId: "r1" }],
                 links: [{ evidenceId: "ev1", ruleId: "r1" }],
+                candidateWindows: [{ windowId: "w1", conversationId: "c1", matchedRuleId: "r1" }],
+                ruleChecks: [{ ruleId: "r1", conversationId: "c1", status: "insufficient_evidence" }],
               },
             }),
           },
@@ -276,6 +420,8 @@ describe("assembleAnswerContext", () => {
     expect(context.knowledgeHits).toEqual([{ title: "FRT coaching" }])
     expect(context.knowledgeMatches).toEqual([{ ruleId: "r1" }])
     expect(context.knowledgeEvidenceLinks).toEqual([{ evidenceId: "ev1", ruleId: "r1" }])
+    expect(context.candidateConversationWindows).toEqual([{ windowId: "w1", conversationId: "c1", matchedRuleId: "r1" }])
+    expect(context.ruleChecks).toEqual([{ ruleId: "r1", conversationId: "c1", status: "insufficient_evidence" }])
     expect(context.supervisorGuidance).toEqual([{ action: "Coach on acknowledgement and FRT" }])
     expect(context.resultRefs).toEqual(["metric:today", "evidence:risk", "knowledge:frt"])
     expect(context.metricStatus).toBe("ready")

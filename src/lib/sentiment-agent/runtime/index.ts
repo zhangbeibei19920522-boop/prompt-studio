@@ -18,6 +18,7 @@ export type {
   RuntimeToolResult,
   RuntimePlannerThreadContext,
   RunSentimentRuntimeInput,
+  MonitorProposal,
   SentimentRuntimeResult,
   SentimentRuntimeState,
   ToolDataRequest,

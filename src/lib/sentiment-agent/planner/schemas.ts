@@ -37,6 +37,32 @@ export type FocusResultSet = {
   items: FocusResultSetItem[]
 }
 
+export type SortDirection = "asc" | "desc"
+
+export type SortClause = {
+  metric: string
+  direction: SortDirection
+}
+
+export type ComparisonOperator = "gt" | "gte" | "lt" | "lte" | "eq"
+
+export type MetricThresholdFilter = {
+  metric: string
+  op: ComparisonOperator
+  value: number
+}
+
+export type StructuredFilters = {
+  agents?: string[]
+  exclude_agents?: string[]
+  teams?: string[]
+  exclude_teams?: string[]
+  sentiment?: ("positive" | "neutral" | "negative")[]
+  resolution_status?: ("resolved" | "unresolved" | "pending")[]
+  risk_tags?: string[]
+  thresholds?: MetricThresholdFilter[]
+}
+
 export type SemanticToolInput = {
   window?: Partial<ResolvedWindow> | null
   time_expression?: string
@@ -48,11 +74,16 @@ export type SemanticToolInput = {
   metrics?: string[]
   group_by?: string[]
   filters?: Record<string, unknown>
+  structured_filters?: StructuredFilters
+  sort?: SortClause
   limit?: number
+  offset?: number
   freshness?: "realtime" | "cache_first" | "historical"
+  topic_reset?: boolean
+  query_overrides?: Record<string, unknown>
 }
 
-export type ResolvedQueryType = "overview" | "ranking" | "breakdown" | "timeseries" | "comparison"
+export type ResolvedQueryType = "overview" | "ranking" | "breakdown" | "timeseries" | "comparison" | "diagnosis"
 
 export type ResolvedToolInput = {
   window: ResolvedWindow
@@ -62,8 +93,12 @@ export type ResolvedToolInput = {
   metrics: string[]
   group_by?: string[]
   filters?: Record<string, unknown>
+  structured_filters?: StructuredFilters
+  sort?: SortClause
   freshness: "realtime" | "cache_first" | "historical"
   limit?: number
+  offset?: number
+  query_overrides?: Record<string, number>
 }
 
 export type PlannerRuntimeContext = {

@@ -1,7 +1,17 @@
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
 import React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 
-import { DetailView } from "@/components/knowledge-automation/detail-view"
+import {
+  DetailView,
+  buildConflictActionCopy,
+  mergePersistedRiskReviewState,
+  buildRuntimeConflictItems,
+  buildRuntimeDeleteItems,
+  buildRuntimeRiskProgress,
+  resolveReferenceVersion,
+} from "@/components/knowledge-automation/detail-view"
 import type { KnowledgeBuildTask, KnowledgeIndexVersion, KnowledgeVersion } from "@/types/database"
 
 function buildTask(): KnowledgeBuildTask {
@@ -375,6 +385,18 @@ const customer = {
 }
 
 describe("DetailView", () => {
+  it("loads index drawer content through paged parent and per-parent chunk APIs", () => {
+    const detailSource = readFileSync(
+      join(process.cwd(), "src/components/knowledge-automation/detail-view.tsx"),
+      "utf8",
+    )
+
+    expect(detailSource).toContain(".listKnowledgeVersionParents(selectedIndexVersion.knowledgeVersionId")
+    expect(detailSource).toContain(".listKnowledgeVersionChunks(selectedIndexVersion.knowledgeVersionId")
+    expect(detailSource).not.toContain("linkedVersion?.parents?.filter((parent)")
+    expect(detailSource).not.toContain("(linkedVersion.chunks ?? []).filter((chunk) => chunk.parentId === selectedParent.id)")
+  })
+
   it("shows loading before full task version detail is ready", () => {
     const task = buildTask()
     const summaryVersion = {
@@ -435,9 +457,9 @@ describe("DetailView", () => {
     expect(riskHtml).toContain("退款政策说明")
     expect(riskHtml).toContain("Agent Assist.xlsx 的平台说明尚未归入问答对")
     expect(riskHtml).toContain("待归类与待补充")
-    expect(riskHtml).toContain("合并冲突（1）")
-    expect(riskHtml).toContain("高风险删除（1）")
-    expect(riskHtml).toContain("待归类与待补充（2）")
+    expect(riskHtml).toContain("合并冲突（1/1）")
+    expect(riskHtml).toContain("高风险删除（1/1）")
+    expect(riskHtml).toContain("待归类与待补充（2/2）")
     expect(riskHtml).not.toContain("待归类与待补充摘要")
     expect(riskHtml).not.toContain("当前知识版本中存在同题内容，请结合本次内容确认最终口径。")
     expect(riskHtml).not.toContain("系统建议保留的内容")
@@ -464,6 +486,12 @@ describe("DetailView", () => {
     expect(cleanedHtml).toContain("路由器密码如何重置？")
     expect(cleanedHtml).toContain("Agent Assist.xlsx")
     expect(cleanedHtml).toContain("router_password_reset")
+    expect(cleanedHtml).toContain("当前草稿 14 条")
+    expect(cleanedHtml).toContain("当前页 1 条")
+    expect(cleanedHtml).toContain("本轮生成 14 条")
+    expect(cleanedHtml).toContain('aria-label="问答对草稿列表"')
+    expect(cleanedHtml).toContain("max-h-[420px]")
+    expect(cleanedHtml).toContain("overflow-y-auto")
     expect(cleanedHtml).not.toContain("年假申请规则")
   })
 
@@ -573,6 +601,640 @@ describe("DetailView", () => {
       />,
     )
 
-    expect(riskHtml).toContain("合并冲突（1）")
+    expect(riskHtml).toContain("合并冲突（1/1）")
+  })
+
+  it("counts only unresolved risk confirmation items", () => {
+    expect(
+      buildRuntimeRiskProgress({
+        conflictItems: [{ id: "conflict-1" }, { id: "conflict-2" }],
+        deleteItems: [{ id: "delete-1" }],
+        supplementItems: [{ id: "supplement-1" }],
+        resolvedResults: { "conflict-1": "已采用本次文档库内容" },
+        supplementResults: { "supplement-1": "已标记新建问答对" },
+      }),
+    ).toEqual({
+      unresolvedConflictCount: 1,
+      unresolvedDeleteCount: 1,
+      unresolvedSupplementCount: 0,
+      pendingCount: 2,
+    })
+  })
+
+  it("uses deduplicated runtime risk item counts for the header pending total", () => {
+    const version = buildVersion()
+    const task = {
+      ...buildTask(),
+      baseVersionId: null,
+    }
+    version.stageSummary = {
+      ...version.stageSummary,
+      highRiskCount: 15,
+      blockedCount: 11,
+      pendingCount: 0,
+    }
+    version.coverageAudit = {
+      ...version.coverageAudit,
+      orphanRecords: [],
+      ambiguityRecords: [],
+    }
+    version.manifest.stageSummary = {
+      ...version.manifest.stageSummary,
+      highRiskCount: 15,
+      blockedCount: 11,
+      pendingCount: 0,
+    }
+    version.manifest.pendingRecords = []
+    version.manifest.highRiskRecords = Array.from({ length: 15 }, (_, index) => ({
+      id: `risk-${index}`,
+      question: `High risk policy ${index}`,
+      reason: "Matched generic high-risk policy keywords",
+      answerPreview: `High risk answer ${index}`,
+      sourceFiles: ["risk.xlsx"],
+    }))
+    version.manifest.blockedRecords = [
+      ...Array.from({ length: 6 }, (_, index) => ({
+        id: `blocked-duplicate-${index}`,
+        question: "What is a duplicate conflict?",
+        reason: "Conflicting answers were detected for the same normalized question",
+        sourceFiles: ["conflict-a.xlsx"],
+      })),
+      ...Array.from({ length: 5 }, (_, index) => ({
+        id: `blocked-unique-${index}`,
+        question: `What is unique conflict ${index}?`,
+        reason: "Conflicting answers were detected for the same normalized question",
+        sourceFiles: ["conflict-a.xlsx"],
+      })),
+    ]
+    version.manifest.stageArtifacts.conflictRecords = [
+      ...Array.from({ length: 6 }, (_, index) => ({
+        id: `blocked-duplicate-${index}`,
+        question: "What is a duplicate conflict?",
+        answer: "Duplicate right answer.",
+        sourceDocumentName: "conflict-a.xlsx",
+        blockedReason: "Conflicting answers were detected for the same normalized question",
+      })),
+      {
+        id: "paired-duplicate",
+        question: "What is a duplicate conflict?",
+        answer: "Duplicate left answer.",
+        sourceDocumentName: "conflict-b.xlsx",
+        blockedReason: "Conflicting answers were detected for the same normalized question",
+      },
+      ...Array.from({ length: 5 }, (_, index) => ({
+        id: `blocked-unique-${index}`,
+        question: `What is unique conflict ${index}?`,
+        answer: `Unique right answer ${index}.`,
+        sourceDocumentName: "conflict-a.xlsx",
+        blockedReason: "Conflicting answers were detected for the same normalized question",
+      })),
+      ...Array.from({ length: 5 }, (_, index) => ({
+        id: `paired-unique-${index}`,
+        question: `What is unique conflict ${index}?`,
+        answer: `Unique left answer ${index}.`,
+        sourceDocumentName: "conflict-b.xlsx",
+        blockedReason: "Conflicting answers were detected for the same normalized question",
+      })),
+    ]
+
+    const html = renderToStaticMarkup(
+      <DetailView
+        customer={customer}
+        detailState="risk"
+        detailMode="candidate"
+        activeTab="risk"
+        task={task}
+        version={version}
+        versions={[version]}
+        indexVersions={[buildIndexVersion()]}
+        versionDetails={{ [version.id]: version }}
+        onTabChange={() => undefined}
+        onBack={() => undefined}
+        onSetState={() => undefined}
+        onLoadVersionDetail={() => Promise.resolve()}
+      />,
+    )
+
+    expect(html).toContain("合并冲突（6/6）")
+    expect(html).toContain("高风险删除（15/15）")
+    expect(html).toMatch(/待确认[\s\S]{0,300}>21<\/p>/)
+    expect(html).not.toMatch(/待确认[\s\S]{0,300}>26<\/p>/)
+  })
+
+  it("hydrates persisted risk review decisions so completed items stay resolved", () => {
+    const task = {
+      ...buildTask(),
+      input: {
+        ...buildTask().input,
+        riskReviewDecisions: [
+          {
+            itemId: "blocked-1",
+            itemType: "conflict" as const,
+            result: "已采用本次文档库内容",
+            resolvedAt: "2026-04-23T08:12:00.000Z",
+          },
+          {
+            itemId: "risk-1",
+            itemType: "delete" as const,
+            result: "已保持删除",
+            resolvedAt: "2026-04-23T08:12:00.000Z",
+          },
+          {
+            itemId: "orphan-0",
+            itemType: "supplement" as const,
+            result: "已标记新建问答对",
+            resolvedAt: "2026-04-23T08:12:00.000Z",
+          },
+          {
+            itemId: "pending-0",
+            itemType: "supplement" as const,
+            result: "已标记暂不纳入本轮知识版本",
+            resolvedAt: "2026-04-23T08:12:00.000Z",
+          },
+        ],
+      },
+    }
+
+    const html = renderToStaticMarkup(
+      <DetailView
+        customer={customer}
+        detailState="risk"
+        detailMode="candidate"
+        activeTab="risk"
+        task={task}
+        version={buildVersion()}
+        versions={[buildVersion(), buildBaseVersion()]}
+        indexVersions={[buildIndexVersion()]}
+        versionDetails={{ [buildVersion().id]: buildVersion(), [buildBaseVersion().id]: buildBaseVersion() }}
+        onTabChange={() => undefined}
+        onBack={() => undefined}
+        onSetState={() => undefined}
+        onLoadVersionDetail={() => Promise.resolve()}
+      />,
+    )
+
+    expect(html).toContain("待归类与待补充（0/2）")
+    expect(html).toContain("合并冲突（0/1）")
+    expect(html).toContain("高风险删除（0/1）")
+    expect(html).toContain("风险与冲突已处理完成，可以进入清洗结果确认。")
+  })
+
+  it("keeps local risk review choices when the same task refreshes with stale decisions", () => {
+    const merged = mergePersistedRiskReviewState({
+      previousTaskId: "task-1",
+      currentTaskId: "task-1",
+      current: {
+        resolvedResults: { "risk-1": "已恢复到本轮内容" },
+        supplementResults: {},
+        editableContents: { "risk-1": "Recovered answer" },
+      },
+      persisted: {
+        resolvedResults: { "risk-1": "已保持删除" },
+        supplementResults: {},
+        editableContents: { "risk-1": "本轮继续保持删除，不纳入知识版本。" },
+      },
+    })
+
+    expect(merged.resolvedResults["risk-1"]).toBe("已恢复到本轮内容")
+    expect(merged.editableContents["risk-1"]).toBe("Recovered answer")
+  })
+
+  it("replaces hydrated risk review choices when switching tasks", () => {
+    const merged = mergePersistedRiskReviewState({
+      previousTaskId: "task-1",
+      currentTaskId: "task-2",
+      current: {
+        resolvedResults: { "risk-1": "已恢复到本轮内容" },
+        supplementResults: {},
+        editableContents: { "risk-1": "Recovered answer" },
+      },
+      persisted: {
+        resolvedResults: { "risk-2": "已保持删除" },
+        supplementResults: {},
+        editableContents: { "risk-2": "本轮继续保持删除，不纳入知识版本。" },
+      },
+    })
+
+    expect(merged.resolvedResults).toEqual({ "risk-2": "已保持删除" })
+    expect(merged.editableContents).toEqual({ "risk-2": "本轮继续保持删除，不纳入知识版本。" })
+  })
+
+  it("renders only the selected cleaned draft detail when question titles repeat", () => {
+    const version = buildVersion()
+    version.parents = [
+      {
+        ...version.parents![0],
+        id: "parent-duplicate-1",
+        question: "What ports does the TV have?",
+        answer: "Answer for first scoped model.",
+        sourceFiles: ["FAQ A.xlsx"],
+      },
+      {
+        ...version.parents![0],
+        id: "parent-duplicate-2",
+        question: "What ports does the TV have?",
+        answer: "Answer for second scoped model.",
+        sourceFiles: ["FAQ B.xlsx"],
+      },
+    ]
+
+    const html = renderToStaticMarkup(
+      <DetailView
+        customer={customer}
+        detailState="review"
+        detailMode="candidate"
+        activeTab="cleaned"
+        task={buildTask()}
+        version={version}
+        versions={[version]}
+        indexVersions={[buildIndexVersion()]}
+        versionDetails={{ [version.id]: version }}
+        onTabChange={() => undefined}
+        onBack={() => undefined}
+        onSetState={() => undefined}
+        onLoadVersionDetail={() => Promise.resolve()}
+      />,
+    )
+
+    expect(html).toContain("Answer for first scoped model.")
+    expect(html).not.toContain("Answer for second scoped model.")
+  })
+
+  it("labels first-version conflicts as current document content on both sides", () => {
+    const version = buildVersion()
+
+    version.manifest.blockedRecords = [
+      {
+        id: "blocked-current-1",
+        question: "Does this TV support Dolby Vision?",
+        reason: "Conflicting answers were detected for the same normalized question",
+        sourceFiles: ["Model FAQ A.xlsx"],
+      },
+    ]
+    version.manifest.stageArtifacts.conflictRecords = [
+      {
+        id: "blocked-current-1",
+        question: "Does this TV support Dolby Vision?",
+        answerPreview: "The 65M550KU supports Dolby Vision.",
+        sourceDocumentName: "Model FAQ A.xlsx",
+        sourceFiles: ["Model FAQ A.xlsx"],
+        blockedReason: "Conflicting answers were detected for the same normalized question",
+      },
+      {
+        id: "blocked-current-2",
+        question: "Does this TV support Dolby Vision?",
+        answerPreview: "Dolby Vision support depends on the selected model.",
+        sourceDocumentName: "Model FAQ B.xlsx",
+        sourceFiles: ["Model FAQ B.xlsx"],
+        blockedReason: "Conflicting answers were detected for the same normalized question",
+      },
+    ]
+
+    const items = buildRuntimeConflictItems(version, null)
+
+    expect(items).toHaveLength(1)
+    expect(items[0]).toEqual(
+      expect.objectContaining({
+        currentTitle: "本次文档库内容",
+        currentSource: "Model FAQ B.xlsx",
+        currentText: "Dolby Vision support depends on the selected model.",
+        incomingTitle: "本次文档库内容",
+        incomingSource: "Model FAQ A.xlsx",
+        incomingText: "The 65M550KU supports Dolby Vision.",
+      }),
+    )
+    expect(items[0]?.currentText).not.toContain("当前没有可直接对比的已发布知识版本内容")
+  })
+
+  it("uses review parents as the left side when full parents are not hydrated", () => {
+    const version = buildVersion()
+    version.parents = undefined
+    version.reviewParents = [
+      {
+        ...buildVersion().parents![0],
+        id: "parent-hdmi",
+        question: "What is an ultra high speed HDMI cable?",
+        answer: "This is an Ultra High-Speed category 3 HDMI Cable tested at data transfer rates up to 48 Gb/s.",
+        questionAliases: [],
+        metadata: { rowIndex: 440 },
+        sourceFiles: ["toshiba.xlsx"],
+        sourceRecordIds: ["toshiba:440:default"],
+      },
+    ]
+    version.manifest.blockedRecords = [
+      {
+        id: "blocked-hdmi",
+        question: "What Is an Ultra High-Speed HDMI Cable?",
+        reason: "Conflicting answers were detected for the same normalized question",
+        sourceFiles: ["toshiba.xlsx"],
+      },
+    ]
+    version.manifest.stageArtifacts.conflictRecords = [
+      {
+        id: "blocked-hdmi",
+        question: "What Is an Ultra High-Speed HDMI Cable?",
+        answer: "Ultra High-Speed HDMI cables are a new cable type released for the HDMI 2.1 specification.",
+        sourceDocumentName: "toshiba.xlsx",
+        sourceFiles: ["toshiba.xlsx"],
+        metadata: { rowIndex: 443 },
+        blockedReason: "Conflicting answers were detected for the same normalized question",
+      },
+    ]
+    version.manifest.stageArtifacts.mergedRecords = []
+    version.manifest.stageArtifacts.gatedRecords = []
+    version.manifest.stageArtifacts.promotedRecords = []
+
+    const items = buildRuntimeConflictItems(version, null)
+
+    expect(items).toHaveLength(1)
+    expect(items[0]).toEqual(
+      expect.objectContaining({
+        currentTitle: "本次文档库内容",
+        currentText: "This is an Ultra High-Speed category 3 HDMI Cable tested at data transfer rates up to 48 Gb/s.",
+        incomingTitle: "本次文档库内容",
+        incomingText: "Ultra High-Speed HDMI cables are a new cable type released for the HDMI 2.1 specification.",
+      }),
+    )
+  })
+
+  it("shows the accepted same-run answer from merged records when punctuation differs", () => {
+    const version = buildVersion()
+    version.parents = undefined
+    version.manifest.blockedRecords = [
+      {
+        id: "blocked-hdmi-1",
+        question: "What is HDMI 1.4?",
+        reason: "Conflicting answers were detected for the same normalized question",
+        sourceFiles: ["CdmtoshibaQnADataset_4 27.xlsx"],
+      },
+    ]
+    version.manifest.stageArtifacts.conflictRecords = [
+      {
+        id: "blocked-hdmi-1",
+        question: "What is HDMI 1.4?",
+        answer: "HDMI 1.4 supports 4K video at 30Hz and Audio Return Channel. Therefore, ARC can send TV audio back to an AV receiver or soundbar.",
+        answerPreview: "HDMI 1.4 supports 4K video at 30Hz and Audio Return Channel. Therefo",
+        sourceDocumentName: "CdmtoshibaQnADataset_4 27.xlsx",
+        sourceFiles: ["CdmtoshibaQnADataset_4 27.xlsx"],
+        metadata: { sheetName: "Generic", rowIndex: 200, answerColumn: "default", answerColumnIndex: 3 },
+        blockedReason: "Conflicting answers were detected for the same normalized question",
+      },
+    ]
+    version.manifest.stageArtifacts.mergedRecords = [
+      {
+        id: "winner-hdmi-1",
+        question: "what is HDMI 1.4",
+        canonicalQuestion: "what is HDMI 1.4",
+        answer: "HDMI 1.4 is an HDMI standard for transmitting video and audio signals. It supports increased resolutions and Audio Return Channel.",
+        answerPreview: "HDMI 1.4 is an HDMI standard for transmitting video and audio signals. It supp",
+        sourceDocumentName: "CdmtoshibaQnADataset_4 27.xlsx",
+        sourceFiles: ["CdmtoshibaQnADataset_4 27.xlsx"],
+        metadata: { sheetName: "Generic", rowIndex: 100, answerColumn: "default", answerColumnIndex: 3 },
+      },
+    ]
+
+    const items = buildRuntimeConflictItems(version, null)
+
+    expect(items).toHaveLength(1)
+    expect(items[0]).toEqual(
+      expect.objectContaining({
+        currentTitle: "本次文档库内容",
+        currentSource: expect.stringContaining("行 100"),
+        currentText: "HDMI 1.4 is an HDMI standard for transmitting video and audio signals. It supports increased resolutions and Audio Return Channel.",
+        incomingTitle: "本次文档库内容",
+        incomingSource: expect.stringContaining("行 200"),
+        incomingText: "HDMI 1.4 supports 4K video at 30Hz and Audio Return Channel. Therefore, ARC can send TV audio back to an AV receiver or soundbar.",
+      }),
+    )
+    expect(items[0]?.currentSource).toEqual(expect.stringContaining("列 default"))
+    expect(items[0]?.currentSource).toEqual(expect.stringContaining("第 3 列"))
+    expect(items[0]?.incomingSource).toEqual(expect.stringContaining("列 default"))
+    expect(items[0]?.incomingSource).toEqual(expect.stringContaining("第 3 列"))
+  })
+
+  it("shows the paired scoped answer for default-scope conflicts when full-build details are sampled", () => {
+    const version = buildVersion()
+    const defaultAnswer =
+      'If your Hisense model has Google Assistant built-in on the remote you can press the mic button and say "open Netflix" to launch it directly'
+    const scopedAnswer =
+      "Using your voice to launch Netflix, or access and interact with Netflix content is currently not supported when using the Roku Action on Google. Other voice commands like those for adjusting volume are also not supported when using Netflix."
+
+    version.parents = undefined
+    version.manifest.blockedRecords = [
+      {
+        id: "cdmtv-row-1781-default-scope-conflict",
+        question: "Can I launch Netflix with Google Voice?",
+        reason: "Default answer differs from a scoped answer for the same matrix row",
+        sourceFiles: ["Cdmtv rag data.matrix_cleaned.xlsx"],
+      },
+    ]
+    version.manifest.stageArtifacts.conflictRecords = [
+      {
+        id: "cdmtv-row-1781-default-scope-conflict",
+        question: "Can I launch Netflix with Google Voice?",
+        answer: defaultAnswer,
+        answerPreview: defaultAnswer,
+        sourceDocumentName: "Cdmtv rag data.matrix_cleaned.xlsx",
+        sourceFiles: ["Cdmtv rag data.matrix_cleaned.xlsx"],
+        metadata: {
+          sheetName: "Matrix FAQ",
+          rowIndex: 1781,
+          answerColumn: "defalut",
+          answerColumnIndex: 3,
+          answerSource: "default_scope_conflict",
+          conflictingAnswer: scopedAnswer,
+          conflictingAnswerPreview: scopedAnswer.slice(0, 60),
+          conflictingAnswerColumn: "Roku",
+          conflictingAnswerColumnIndex: 228,
+          scopeSignature: "platform=Roku TV",
+        },
+        blockedReason: "Default answer differs from a scoped answer for the same matrix row",
+      },
+    ]
+    version.manifest.stageArtifacts.mergedRecords = []
+    version.manifest.stageArtifacts.gatedRecords = []
+    version.manifest.stageArtifacts.promotedRecords = []
+
+    const items = buildRuntimeConflictItems(version, null)
+
+    expect(items).toHaveLength(1)
+    expect(items[0]).toEqual(
+      expect.objectContaining({
+        currentTitle: "本次文档库内容",
+        currentText: scopedAnswer,
+        incomingTitle: "本次文档库内容",
+        incomingText: defaultAnswer,
+      }),
+    )
+    expect(items[0]?.currentSource).toEqual(expect.stringContaining("列 Roku"))
+    expect(items[0]?.currentSource).toEqual(expect.stringContaining("第 228 列"))
+    expect(items[0]?.incomingSource).toEqual(expect.stringContaining("列 defalut"))
+    expect(items[0]?.incomingSource).toEqual(expect.stringContaining("第 3 列"))
+  })
+
+  it("does not compare initial full-build conflicts against older versions when baseVersionId is empty", () => {
+    const task = {
+      ...buildTask(),
+      taskType: "full" as const,
+      baseVersionId: null,
+    }
+    const version = buildVersion()
+    const baseVersion = buildBaseVersion()
+
+    version.manifest.blockedRecords = [
+      {
+        id: "blocked-initial-1",
+        question: "设备保修期多久？",
+        reason: "Conflicting answers were detected for the same normalized question",
+        sourceFiles: ["本次 FAQ A.xlsx"],
+      },
+    ]
+    version.manifest.stageArtifacts.conflictRecords = [
+      {
+        id: "blocked-initial-1",
+        question: "设备保修期多久？",
+        answerPreview: "本次文档库答案 B：标准保修期为 24 个月。",
+        sourceDocumentName: "本次 FAQ B.xlsx",
+        sourceFiles: ["本次 FAQ B.xlsx"],
+        blockedReason: "Conflicting answers were detected for the same normalized question",
+      },
+    ]
+    version.manifest.stageArtifacts.mergedRecords = [
+      {
+        id: "winner-initial-1",
+        question: "设备保修期多久？",
+        answerPreview: "本次文档库答案 A：标准保修期为 12 个月。",
+        sourceDocumentName: "本次 FAQ A.xlsx",
+        sourceFiles: ["本次 FAQ A.xlsx"],
+      },
+    ]
+
+    const referenceVersion = resolveReferenceVersion(task, version, [version, baseVersion], {
+      [version.id]: version,
+      [baseVersion.id]: baseVersion,
+    })
+    const items = buildRuntimeConflictItems(version, referenceVersion)
+
+    expect(referenceVersion).toBeNull()
+    expect(items).toHaveLength(1)
+    expect(items[0]).toEqual(
+      expect.objectContaining({
+        currentTitle: "本次文档库内容",
+        currentText: "本次文档库答案 A：标准保修期为 12 个月。",
+        incomingTitle: "本次文档库内容",
+        incomingText: "本次文档库答案 B：标准保修期为 24 个月。",
+      }),
+    )
+  })
+
+  it("labels same-run conflict actions by side instead of repeating document source wording", () => {
+    const version = buildVersion()
+    version.parents = undefined
+    version.manifest.blockedRecords = [
+      {
+        id: "blocked-initial-1",
+        question: "设备保修期多久？",
+        reason: "Conflicting answers were detected for the same normalized question",
+        sourceFiles: ["本次 FAQ B.xlsx"],
+      },
+    ]
+    version.manifest.stageArtifacts.conflictRecords = [
+      {
+        id: "blocked-initial-1",
+        question: "设备保修期多久？",
+        answerPreview: "本次文档库答案 B：标准保修期为 24 个月。",
+        sourceDocumentName: "本次 FAQ B.xlsx",
+        sourceFiles: ["本次 FAQ B.xlsx"],
+      },
+    ]
+    version.manifest.stageArtifacts.mergedRecords = [
+      {
+        id: "winner-initial-1",
+        question: "设备保修期多久？",
+        answerPreview: "本次文档库答案 A：标准保修期为 12 个月。",
+        sourceDocumentName: "本次 FAQ A.xlsx",
+        sourceFiles: ["本次 FAQ A.xlsx"],
+      },
+    ]
+
+    const [item] = buildRuntimeConflictItems(version, null)
+
+    expect(buildConflictActionCopy(item)).toEqual(
+      expect.objectContaining({
+        leftLabel: "使用左侧内容",
+        leftResult: "已使用左侧内容",
+        rightLabel: "使用右侧内容",
+        rightResult: "已使用右侧内容",
+      }),
+    )
+  })
+
+  it("does not pair same-run plus and minus panel button questions as the same conflict", () => {
+    const version = buildVersion()
+    version.parents = undefined
+    version.manifest.blockedRecords = [
+      {
+        id: "blocked-channel-minus",
+        question: "Function of Channel – panel button",
+        reason: "Conflicting answers were detected for the same normalized question",
+        sourceFiles: ["panel-buttons.xlsx"],
+      },
+    ]
+    version.manifest.stageArtifacts.conflictRecords = [
+      {
+        id: "blocked-channel-minus",
+        question: "Function of Channel – panel button",
+        answer: "Moves the highlighted item down in the current menu.",
+        sourceDocumentName: "panel-buttons.xlsx",
+        sourceFiles: ["panel-buttons.xlsx"],
+      },
+    ]
+    version.manifest.stageArtifacts.mergedRecords = [
+      {
+        id: "winner-channel-plus",
+        question: "Function of Channel + panel button",
+        answer: "Moves the highlighted item up in the current menu.",
+        sourceDocumentName: "panel-buttons.xlsx",
+        sourceFiles: ["panel-buttons.xlsx"],
+      },
+    ]
+
+    const items = buildRuntimeConflictItems(version, null)
+
+    expect(items[0]).toEqual(
+      expect.objectContaining({
+        currentText: "本次文档库中没有可直接对比的另一条冲突内容。",
+        incomingText: "Moves the highlighted item down in the current menu.",
+      }),
+    )
+  })
+
+  it("puts the specific high-risk match directly in the delete suggestion", () => {
+    const version = buildVersion()
+    version.manifest.highRiskRecords = [
+      {
+        id: "risk-delete-1",
+        question: "Gift card destruction policy",
+        reason: "Matched generic high-risk policy keywords",
+        sourceFiles: ["$20 Large TV Panel Destroy eGift Card Policy.docx"],
+      },
+    ]
+    version.manifest.stageArtifacts.promotedRecords = [
+      {
+        id: "risk-delete-1",
+        question: "Gift card destruction policy",
+        answerPreview: "Destroy the panel and issue a $20 eGift card.",
+        sourceDocumentName: "$20 Large TV Panel Destroy eGift Card Policy.docx",
+        sourceFiles: ["$20 Large TV Panel Destroy eGift Card Policy.docx"],
+        riskReason: "Matched generic high-risk policy keywords",
+      },
+    ]
+
+    expect(buildRuntimeDeleteItems(version)[0]).toEqual(
+      expect.objectContaining({
+        deleteSuggestion: expect.stringContaining("命中高风险关键词：gift card、destroy"),
+      }),
+    )
+    expect(buildRuntimeDeleteItems(version)[0]).not.toHaveProperty("deleteReasonDetail")
   })
 })

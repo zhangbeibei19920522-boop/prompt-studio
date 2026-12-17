@@ -66,6 +66,13 @@ function asArray(value: FrontmatterValue | undefined): string[] {
   return Array.isArray(value) ? value.filter(Boolean) : [value].filter(Boolean)
 }
 
+function asNumber(value: FrontmatterValue | undefined): number | undefined {
+  const raw = asString(value)
+  if (!raw) return undefined
+  const parsed = Number(raw)
+  return Number.isFinite(parsed) ? parsed : undefined
+}
+
 function extractTitle(body: string, sourceFile: string): string {
   const heading = body.match(/^#\s+(.+?)\s*$/m)
   if (heading) return heading[1].trim()
@@ -145,8 +152,11 @@ export function parseKnowledgeMarkdownAsset(content: string, sourceFile: string)
     knowledgeId: asString(frontmatter.knowledge_id) ?? sourceFile.replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, ""),
     sourceDoc: asString(frontmatter.source_doc),
     sourceSection: asString(frontmatter.source_section),
+    sourcePage: asNumber(frontmatter.source_page),
     category: asString(frontmatter.category),
     title,
+    aliases: asArray(frontmatter.aliases),
+    searchTerms: asArray(frontmatter.search_terms),
     summary: asString(frontmatter.summary) ?? firstParagraph(body),
     ruleText,
     doActions: doActions.length > 0 ? doActions : extractList(sections.get("do")),
@@ -156,6 +166,7 @@ export function parseKnowledgeMarkdownAsset(content: string, sourceFile: string)
     scenarioTags: asArray(frontmatter.scenario_tags),
     applicableScope: asArray(frontmatter.applicable_scope),
     version: asString(frontmatter.version),
+    confidence: asString(frontmatter.confidence),
     sourceFile,
     body,
   }

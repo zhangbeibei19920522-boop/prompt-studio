@@ -1,5 +1,6 @@
 import type {
   ApiResponse,
+  CompleteKnowledgeRiskReviewRequest,
   CreateKnowledgeBaseRequest,
   CreateKnowledgeBuildTaskRequest,
   CreateKnowledgeBuildTaskResponse,
@@ -14,6 +15,8 @@ import type {
   GenerateConfiguredTestSuiteRequest,
   GenerateConfiguredTestSuiteResponse,
   KnowledgeVersionPushResponse,
+  KnowledgeVersionChunksResponse,
+  KnowledgeVersionParentsResponse,
   UpdateTestSuiteRequest,
   CreateTestCaseRequest,
   UpdateTestCaseRequest,
@@ -43,6 +46,7 @@ import type {
   ConversationAuditJob,
   ConversationAuditConversation,
   ConversationAuditTurn,
+  CustomerMappingSummary,
 } from '@/types/database'
 import type { CreateConversationAuditJobRequest } from '@/types/api'
 
@@ -95,7 +99,7 @@ export const settingsApi = {
 export const projectsApi = {
   list: () => fetchApi<Project[]>('/api/projects'),
   get: (id: string) => fetchApi<Project>(`/api/projects/${id}`),
-  create: (data: Omit<Project, 'id' | 'createdAt' | 'updatedAt'>) =>
+  create: (data: Omit<Project, 'id' | 'createdAt' | 'updatedAt' | 'customerKey'> & { customerKey?: string }) =>
     fetchApi<Project>('/api/projects', {
       method: 'POST',
       body: JSON.stringify(data),
@@ -334,6 +338,11 @@ export const knowledgeApi = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
+  saveKnowledgeRiskReview: (taskId: string, data: CompleteKnowledgeRiskReviewRequest) =>
+    fetchApi<KnowledgeBuildTask>(`/api/knowledge-build-tasks/${taskId}/risk-review`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
   listKnowledgeMappingVersions: (projectId: string) =>
     fetchApi<KnowledgeScopeMappingVersion[]>(`/api/projects/${projectId}/knowledge-mapping-versions`),
   createKnowledgeMappingVersion: (projectId: string, data: CreateKnowledgeMappingVersionRequest) =>
@@ -343,6 +352,8 @@ export const knowledgeApi = {
     }),
   listKnowledgeScopeMappings: (projectId: string) =>
     fetchApi<KnowledgeScopeMapping[]>(`/api/projects/${projectId}/knowledge-scope-mappings`),
+  listProjectCustomerMappings: (projectId: string) =>
+    fetchApi<CustomerMappingSummary[]>(`/api/projects/${projectId}/customer-mappings`),
   createKnowledgeScopeMapping: (projectId: string, data: CreateKnowledgeScopeMappingRequest) =>
     fetchApi<KnowledgeScopeMappingDetail>(`/api/projects/${projectId}/knowledge-scope-mappings`, {
       method: 'POST',
@@ -405,6 +416,29 @@ export const knowledgeApi = {
     fetchApi<KnowledgeIndexVersion[]>(`/api/projects/${projectId}/knowledge-index-versions`),
   getKnowledgeVersion: (id: string) =>
     fetchApi<KnowledgeVersion>(`/api/knowledge-versions/${id}`),
+  listKnowledgeVersionParents: (
+    id: string,
+    params?: {
+      page?: number
+      pageSize?: number
+      query?: string
+    },
+  ) => {
+    const search = new URLSearchParams()
+    if (params?.page) search.set('page', String(params.page))
+    if (params?.pageSize) search.set('pageSize', String(params.pageSize))
+    if (params?.query) search.set('q', params.query)
+    const suffix = search.toString() ? `?${search.toString()}` : ''
+    return fetchApi<KnowledgeVersionParentsResponse>(`/api/knowledge-versions/${id}/parents${suffix}`)
+  },
+  listKnowledgeVersionChunks: (id: string, parentId: string) =>
+    fetchApi<KnowledgeVersionChunksResponse>(
+      `/api/knowledge-versions/${id}/chunks?parentId=${encodeURIComponent(parentId)}`,
+    ),
+  generateKnowledgeIndex: (id: string) =>
+    fetchApi<KnowledgeVersionPushResponse>(`/api/knowledge-versions/${id}/index`, {
+      method: 'POST',
+    }),
   pushStg: (id: string) =>
     fetchApi<KnowledgeVersionPushResponse>(`/api/knowledge-versions/${id}/push-stg`, {
       method: 'POST',

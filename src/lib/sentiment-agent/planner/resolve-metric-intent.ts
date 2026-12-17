@@ -1,4 +1,4 @@
-import { metricBundle } from "@/lib/sentiment-agent/metric-catalog"
+import { SENTIMENT_METRIC_BUNDLES, isKnownMetricId, metricBundle } from "@/lib/sentiment-agent/metric-catalog"
 import type { QueryToolName, ResolvedQueryType, ResolvedScope, SemanticToolInput } from "./schemas"
 
 export type MetricIntentResolution =
@@ -14,17 +14,40 @@ export type MetricIntentResolution =
       userMessage: string
     }
 
-function normalizeText(value?: string): string {
-  return (value ?? "").trim().toLowerCase().replace(/\s+/g, " ")
-}
-
 function normalizeQueryType(value?: string): ResolvedQueryType | undefined {
-  const text = normalizeText(value)
+  const text = (value ?? "").trim().toLowerCase()
   if (!text) return undefined
   if (text === "agent_ranking" || text === "team_ranking") return "ranking"
-  if (["overview", "ranking", "breakdown", "timeseries", "comparison"].includes(text)) {
+  if (["overview", "ranking", "breakdown", "timeseries", "comparison", "diagnosis"].includes(text)) {
     return text as ResolvedQueryType
   }
+  return undefined
+}
+
+function defaultMetricsForQueryType(
+  queryType: ResolvedQueryType | undefined,
+  scope: ResolvedScope
+): string[] {
+  switch (queryType) {
+    case "ranking":
+      return metricBundle("agentRisk")
+    case "diagnosis":
+      // 诊断取证据会话用风险维度筛选；指标只是辅助，核心是知识匹配
+      return scope.agent ? metricBundle("agentRootCause") : metricBundle("agentRisk")
+    case "breakdown":
+      return scope.agent ? metricBundle("agentRootCause") : metricBundle("globalRootCause")
+    case "timeseries":
+      return metricBundle("trend")
+    case "comparison":
+      return metricBundle("overview")
+    case "overview":
+    default:
+      return metricBundle("overview")
+  }
+}
+
+function defaultLimitForQueryType(queryType: ResolvedQueryType | undefined): number | undefined {
+  if (queryType === "ranking" || queryType === "breakdown") return 20
   return undefined
 }
 
@@ -34,69 +57,43 @@ export function resolveMetricIntent(
   scope: ResolvedScope,
   hasComparisonWindow: boolean
 ): MetricIntentResolution {
-  const intent = normalizeText(rawInput.metric_intent)
   const queryType = hasComparisonWindow
     ? "comparison"
     : normalizeQueryType(rawInput.query_type)
 
   if (toolName === "query_conversations") {
+    const metrics = rawInput.metrics?.length ? rawInput.metrics : metricBundle("conversationDefaults")
+    const unknown = metrics.filter((id) => !isKnownMetricId(id))
+    if (unknown.length > 0) {
+      return {
+        status: "unsupported",
+        reason: "unknown_metric_ids",
+        userMessage: `未识别的指标 id: ${unknown.join("、")}。请从指标目录中选择。`,
+      }
+    }
     return {
       status: "ready",
       queryType: queryType ?? "breakdown",
-      metrics: rawInput.metrics?.length ? rawInput.metrics : metricBundle("conversationDefaults"),
+      metrics,
       limit: rawInput.limit ?? 10,
     }
   }
 
-  if (intent.includes("agent risk") || intent.includes("坐席风险") || rawInput.query_type === "agent_ranking") {
+  const metricsFromInput = rawInput.metrics?.length ? rawInput.metrics : undefined
+  const metrics = metricsFromInput ?? defaultMetricsForQueryType(queryType, scope)
+  const unknown = metrics.filter((id) => !isKnownMetricId(id))
+  if (unknown.length > 0) {
     return {
-      status: "ready",
-      queryType: queryType ?? "ranking",
-      metrics: metricBundle("agentRisk"),
-      limit: rawInput.limit ?? 20,
-    }
-  }
-
-  if (intent.includes("team") || intent.includes("团队") || rawInput.query_type === "team_ranking") {
-    return {
-      status: "ready",
-      queryType: queryType ?? "ranking",
-      metrics: metricBundle("teamRisk"),
-      limit: rawInput.limit ?? 20,
-    }
-  }
-
-  if (intent.includes("why") || intent.includes("为什么") || intent.includes("原因") || intent.includes("root cause")) {
-    return {
-      status: "ready",
-      queryType: queryType ?? "breakdown",
-      metrics: scope.agent ? metricBundle("agentRootCause") : metricBundle("globalRootCause"),
-      limit: rawInput.limit ?? 20,
-    }
-  }
-
-  if (intent.includes("trend") || intent.includes("趋势") || queryType === "timeseries") {
-    return {
-      status: "ready",
-      queryType: queryType ?? "timeseries",
-      metrics: metricBundle("trend"),
-      limit: rawInput.limit,
-    }
-  }
-
-  if (intent.includes("overview") || intent.includes("整体") || intent.includes("总览") || !intent) {
-    return {
-      status: "ready",
-      queryType: queryType ?? "overview",
-      metrics: rawInput.metrics?.length ? rawInput.metrics : metricBundle("overview"),
-      limit: rawInput.limit,
+      status: "unsupported",
+      reason: "unknown_metric_ids",
+      userMessage: `未识别的指标 id: ${unknown.join("、")}。请从指标目录中选择，可用 bundle: ${Object.keys(SENTIMENT_METRIC_BUNDLES).join("、")}。`,
     }
   }
 
   return {
-    status: "unsupported",
-    reason: "unsupported_metric_intent",
-    userMessage: `当前暂不支持该指标意图：${rawInput.metric_intent}`,
+    status: "ready",
+    queryType: queryType ?? "overview",
+    metrics,
+    limit: rawInput.limit ?? defaultLimitForQueryType(queryType),
   }
 }
-

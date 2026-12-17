@@ -2,7 +2,10 @@ import fs from 'node:fs'
 
 import { NextResponse } from 'next/server'
 
-import { findKnowledgeVersionById } from '@/lib/db/repositories/knowledge-versions'
+import {
+  findKnowledgeReviewParentsByVersionId,
+  findKnowledgeVersionSummaryById,
+} from '@/lib/db/repositories/knowledge-versions'
 import type { KnowledgeArtifactManifest } from '@/types/database'
 
 const EMPTY_STAGE_ARTIFACTS: KnowledgeArtifactManifest['stageArtifacts'] = {
@@ -40,13 +43,36 @@ function normalizeKnowledgeArtifactManifest(
   }
 }
 
+function toStringValue(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+function collectReviewParentQuestions(manifest: KnowledgeArtifactManifest | null): string[] {
+  if (!manifest) return []
+
+  const questions = new Set<string>()
+  const addQuestion = (record: Record<string, unknown>) => {
+    const question = toStringValue(record.canonicalQuestion) || toStringValue(record.question)
+    if (question) questions.add(question)
+  }
+
+  for (const record of manifest.blockedRecords) {
+    addQuestion(record)
+  }
+  for (const record of manifest.stageArtifacts.conflictRecords) {
+    addQuestion(record)
+  }
+
+  return [...questions]
+}
+
 export async function GET(
   _request: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
     const { id } = await params
-    const data = findKnowledgeVersionById(id)
+    const data = findKnowledgeVersionSummaryById(id)
 
     if (!data) {
       return NextResponse.json(
@@ -63,7 +89,9 @@ export async function GET(
       manifest = normalizeKnowledgeArtifactManifest(rawManifest)
     }
 
-    return NextResponse.json({ success: true, data: { ...data, manifest }, error: null })
+    const reviewParents = findKnowledgeReviewParentsByVersionId(id, collectReviewParentQuestions(manifest))
+
+    return NextResponse.json({ success: true, data: { ...data, manifest, reviewParents }, error: null })
   } catch (error) {
     console.error('[GET /api/knowledge-versions/[id]]', error)
     return NextResponse.json(

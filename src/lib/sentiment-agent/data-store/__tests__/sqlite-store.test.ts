@@ -47,7 +47,10 @@ describe("sqlite sentiment data store", () => {
         "sentiment_raw_details",
         "sentiment_raw_fetches",
         "sentiment_raw_reports",
+        "sentiment_rule_evaluations",
+        "sentiment_training_rules",
         "sentiment_turns",
+        "sentiment_watches",
       ])
     } finally {
       ctx.cleanup()

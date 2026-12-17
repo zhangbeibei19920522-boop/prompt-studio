@@ -124,6 +124,7 @@ export function updateKnowledgeBuildTask(
     baseVersionId?: string | null
     knowledgeVersionId?: string | null
     knowledgeIndexVersionId?: string | null
+    input?: KnowledgeTaskInput
     stageSummary?: KnowledgeStageSummary | null
     errorMessage?: string | null
     startedAt?: string | null
@@ -161,6 +162,10 @@ export function updateKnowledgeBuildTask(
   if (data.knowledgeIndexVersionId !== undefined) {
     fields.push('knowledge_index_version_id = ?')
     values.push(data.knowledgeIndexVersionId)
+  }
+  if (data.input !== undefined) {
+    fields.push('input_json = ?')
+    values.push(JSON.stringify(data.input))
   }
   if (data.stageSummary !== undefined) {
     fields.push('stage_summary_json = ?')

@@ -1,10 +1,13 @@
 import type {
   KnowledgeBase,
   KnowledgeBuildTask,
+  KnowledgeChunk,
   KnowledgeCoverageAudit,
   KnowledgeIndexVersion,
   KnowledgeManualDraftInput,
+  KnowledgeParentPage,
   KnowledgeRepairQuestionInput,
+  KnowledgeRiskReviewDecision,
   KnowledgeScopeMapping,
   KnowledgeScopeMappingRecord,
   KnowledgeScopeMappingDetail,
@@ -36,7 +39,9 @@ export interface ApiResponse<T> {
 }
 
 // 创建/更新请求类型
-export type CreateProjectRequest = Omit<Project, 'id' | 'createdAt' | 'updatedAt'>
+export type CreateProjectRequest = Omit<Project, 'id' | 'createdAt' | 'updatedAt' | 'customerKey'> & {
+  customerKey?: string
+}
 export type UpdateProjectRequest = Partial<CreateProjectRequest>
 
 export type CreatePromptRequest = Omit<Prompt, 'id' | 'version' | 'createdAt' | 'updatedAt'>
@@ -235,6 +240,18 @@ export interface UpdateKnowledgeBuildTaskRequest {
   errorMessage?: string | null
 }
 
+export interface KnowledgeRiskReviewDecisionInput {
+  itemId: string
+  itemType: KnowledgeRiskReviewDecision['itemType']
+  result: string
+  content?: string
+}
+
+export interface CompleteKnowledgeRiskReviewRequest {
+  decisions: KnowledgeRiskReviewDecisionInput[]
+  complete?: boolean
+}
+
 export interface UpdateKnowledgeVersionRequest {
   status?: KnowledgeVersion['status']
   stageSummary?: KnowledgeStageSummary
@@ -252,3 +269,6 @@ export interface KnowledgeVersionPushResponse {
   version: KnowledgeVersion
   indexVersion: KnowledgeIndexVersion
 }
+
+export type KnowledgeVersionParentsResponse = KnowledgeParentPage
+export type KnowledgeVersionChunksResponse = KnowledgeChunk[]
